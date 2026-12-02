@@ -142,6 +142,39 @@ For decision:
 - "adopted": consensus reached, proceed with the plan
 - "rejected": discussion showed the approach is wrong
 - "no_consensus": unresolved disagreement, Leader decides
+{task_spec_rule}
+"""
+
+
+# Injected only for HALF-mode projects (see DiscussionDriver._finalize). The
+# intake bridge validates this object and files the card directly when it is
+# valid, preserving the discussion's final spec instead of letting the
+# architect rewrite it.
+HALF_TASK_SPEC_RULE = """\
+This project hands adopted motions to the HALF intake bridge. For an
+implementation motion, ALSO include a "task_spec" object when the discussion
+converged on a machine-decidable spec:
+
+  "task_spec": {
+    "slug": "lowercase letters/digits/hyphens, 3-64 chars",
+    "title": "8-120 chars, imperative",
+    "goal": "what to do and what not to do, at least 20 chars",
+    "acceptance": ["3-5 machine-decidable items, each at least 10 chars"],
+    "verify_cmd": "one bash chain joined only by &&; the FINAL segment must be exactly python3 -m pytest -q (Python) or npm test (Node), with no paths or extra flags after it",
+    "context": ["repo-relative paths that already exist"],
+    "paths_allow": ["repo-relative globs the executor may change"],
+    "scope_prefixes": ["diff prefixes such as src/ tests/"]
+  }
+
+Copy the final agreed values VERBATIM from the discussion's final version:
+never rename test functions, rewrite acceptance semantics, or shorten
+verify_cmd. New files must not be listed in context (they do not exist yet).
+The verify_cmd's final segment must be exactly the project's full test
+command: `python3 -m pytest -q`, not `python3 -m pytest -q tests` or
+`python3 -m pytest -q <path>`. HALF runs the command in a fresh worktree;
+do not add a subdirectory to work around local untracked files.
+Omit task_spec entirely when the final spec is incomplete; the intake bridge
+will fall back to the architect.
 """
 
 

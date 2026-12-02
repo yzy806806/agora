@@ -47,8 +47,14 @@ def create_motion(
     source_task_id: str = "",
     project: str = "",
     tenant: Optional[str] = None,
+    kind: str = "",
 ) -> str:
-    """Create a motion sub-task under the chat root. Returns the task id."""
+    """Create a motion sub-task under the chat root. Returns the task id.
+
+    ``kind`` is the motion class used by execution bridges: "implementation"
+    for work that changes the repo, "decision" for votes/rulings that must not
+    become execution cards. Empty keeps the legacy unclassified behaviour.
+    """
     title = (title or "").strip()
     if not title:
         raise ValueError("title is required")
@@ -75,6 +81,7 @@ def create_motion(
         source_task_id=source_task_id,
         project=project,
         chat_root_id=chat_root_id,
+        kind=kind,
     )
     return motion_id
 
@@ -123,6 +130,7 @@ def get_motion(conn, motion_id: str) -> Optional[dict[str, Any]]:
         "source_task_id": meta.get("source_task_id", ""),
         "project": meta.get("project", ""),
         "chat_root_id": meta.get("chat_root_id", ""),
+        "kind": meta.get("kind", ""),
         "created_at": task.created_at,
         "completed_at": task.completed_at,
     }
@@ -272,6 +280,7 @@ def close_motion(
     decision: str,
     rationale: str = "",
     action_items: Optional[list[str]] = None,
+    task_spec: Optional[dict[str, Any]] = None,
 ) -> None:
     """Write the conclusion into task.result and complete the motion task.
 
@@ -290,11 +299,20 @@ def close_motion(
         if not rationale:
             rationale = "Motion closed as 'adopted' but had no discussion; downgraded by storage guard."
 
-    result = json.dumps({
+    meta = get_motion_meta(conn, motion_id)
+    payload: dict[str, Any] = {
         "decision": decision,
         "rationale": rationale,
         "action_items": action_items or [],
-    }, ensure_ascii=False)
+        # Carry the raise-time class into the result so execution bridges can
+        # skip decisions without guessing from the title.
+        "kind": meta.get("kind", ""),
+    }
+    # Optional verbatim 8-key spec consumed by HALF's intake bridge. It is
+    # omitted entirely when absent so legacy result shapes stay unchanged.
+    if isinstance(task_spec, dict) and task_spec:
+        payload["task_spec"] = task_spec
+    result = json.dumps(payload, ensure_ascii=False)
 
     # Scope the raw flip to a motion this module owns. A bare UPDATE by id
     # would let any caller close an arbitrary kanban task, bypassing
@@ -306,7 +324,7 @@ def close_motion(
     # created with, or the motion-metadata comment this module writes. Accepting
     # both means a task whose title was edited outside Agora still closes.
     _title = getattr(_task, "title", "") or ""
-    if not _title.startswith(MOTION_TITLE_PREFIX) and not get_motion_meta(conn, motion_id):
+    if not _title.startswith(MOTION_TITLE_PREFIX) and not meta:
         raise ValueError(
             f"Task '{motion_id}' is not an Agora motion "
             f"(no {MOTION_TITLE_PREFIX!r} title prefix and no motion metadata; "

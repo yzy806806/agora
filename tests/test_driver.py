@@ -1,6 +1,7 @@
 """Tests for agora.discussion.driver.DiscussionDriver."""
 from __future__ import annotations
 
+from hermes_plugins.agora.agora.discussion import driver as driver_mod
 from hermes_plugins.agora.agora.discussion.driver import DiscussionDriver
 from hermes_plugins.agora.agora.utils import parse_json_response
 
@@ -40,6 +41,29 @@ def test_infer_stance():
 
     # support=0, oppose=0 → "neutral"
     assert driver._infer_stance("This is interesting") == "neutral"
+
+
+def test_build_history_budget_keeps_whole_tail_messages(monkeypatch):
+    """The finalize prompt keeps the closing messages, not the opening ones."""
+    driver = DiscussionDriver(
+        motion_id="stub",
+        chair_profile="leader",
+        participants=["alice"],
+    )
+    messages = [
+        {"role": "alice", "step_type": "speak", "content": f"msg{i}-" + "x" * 80}
+        for i in range(10)
+    ]
+    monkeypatch.setattr(driver_mod.db, "get_messages", lambda motion_id: messages)
+
+    full = driver._build_history(content_limit=1000)
+    assert "msg0-" in full and "msg9-" in full
+
+    tail = driver._build_history(content_limit=1000, budget=200)
+    assert "msg9-" in tail
+    assert "msg0-" not in tail
+    # Whole messages only: a truncated line would not start with "[alice".
+    assert all(line.startswith("[alice") for line in tail.split("\n\n"))
 
 
 def test_parse_json_response():
