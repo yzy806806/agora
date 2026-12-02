@@ -93,6 +93,7 @@ def create_motion(
     project: str = "",
     chat_root_id: str = "",
     tenant: Optional[str] = None,
+    kind: str = "",
 ) -> dict:
     """Create a motion sub-task under the chat root. Returns the motion view.
 
@@ -115,6 +116,7 @@ def create_motion(
             source_task_id=source_task_id,
             project=project,
             tenant=tenant,
+            kind=kind,
         )
         view = _m.get_motion(conn, mid)
         if view is None:  # pragma: no cover — create_motion guarantees existence
@@ -178,6 +180,7 @@ def update_motion_status(
     decision: str = "",
     rationale: str = "",
     action_items: Optional[list[str]] = None,
+    task_spec: Optional[dict[str, Any]] = None,
 ) -> None:
     """Close a motion (only closing is supported on the Kanban backend)."""
     from .. import motion as _m
@@ -187,7 +190,9 @@ def update_motion_status(
         return
     conn = _conn()
     try:
-        _m.close_motion(conn, motion_id=motion_id, decision=decision, rationale=rationale, action_items=action_items)
+        _m.close_motion(conn, motion_id=motion_id, decision=decision,
+                        rationale=rationale, action_items=action_items,
+                        task_spec=task_spec)
     finally:
         conn.close()
 

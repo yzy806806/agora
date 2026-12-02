@@ -3,9 +3,36 @@ from __future__ import annotations
 
 from hermes_plugins.agora.agora.discussion.chair import (
     CHAIR_OPENING_PROMPT,
+    CHAIR_SUMMARY_PROMPT,
+    HALF_TASK_SPEC_RULE,
     build_speaker_prompt,
     build_vote_prompt,
 )
+
+
+def _summary_prompt(task_spec_rule: str) -> str:
+    return CHAIR_SUMMARY_PROMPT.format(
+        title="Test Topic",
+        discussion_history="(none)",
+        vote_summary="",
+        participants="alice, bob",
+        task_spec_rule=task_spec_rule,
+    )
+
+
+def test_summary_prompt_includes_task_spec_rule():
+    """HALF projects get the optional 8-key task_spec schema."""
+    output = _summary_prompt(HALF_TASK_SPEC_RULE)
+    for key in ("task_spec", "slug", "title", "goal", "acceptance",
+                "verify_cmd", "context", "paths_allow", "scope_prefixes"):
+        assert key in output
+    assert "VERBATIM" in output
+
+
+def test_summary_prompt_omits_task_spec_rule_when_empty():
+    """Non-HALF projects keep the original summary schema."""
+    output = _summary_prompt("")
+    assert "task_spec" not in output
 
 
 def test_chair_opening_prompt():

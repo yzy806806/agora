@@ -32,6 +32,7 @@ from .chair import (
     CHAIR_OPENING_PROMPT,
     CHAIR_SUMMARY_PROMPT,
     CHAIR_VOTE_CALL_PROMPT,
+    HALF_TASK_SPEC_RULE,
     build_speaker_prompt,
     build_vote_prompt,
     _escape_format,
@@ -742,7 +743,11 @@ class DiscussionDriver:
         """Generate summary, create tasks, close motion."""
         db.update_motion_state(self.motion_id, "summarizing")
 
-        history = self._build_history()
+        # The chair is stateless, so the final spec must be in this prompt.
+        # Keep the tail (final rulings carry the agreed test names and
+        # verify_cmd) and allow longer individual messages than the speaker
+        # prompts need.
+        history = self._build_history(content_limit=6000, budget=18000)
         votes = db.get_votes(self.motion_id)
         vote_summary = ""
         if votes:
@@ -751,9 +756,11 @@ class DiscussionDriver:
 
         prompt = CHAIR_SUMMARY_PROMPT.format(
             title=_escape_format(title),
-            discussion_history=history[:6000],
+            discussion_history=history,
             vote_summary=vote_summary,
             participants=", ".join(self.participants),
+            task_spec_rule=(HALF_TASK_SPEC_RULE
+                            if self._execution_mode() == "half" else ""),
         )
 
         result = spawn_chair_speak(
@@ -782,6 +789,13 @@ class DiscussionDriver:
             for ai in action_items
         ]
 
+        # An optional, verbatim 8-key task spec for HALF's intake bridge.
+        # Only a dict is carried; anything else is ignored and intake falls
+        # back to the architect.
+        task_spec = summary_data.get("task_spec")
+        if not isinstance(task_spec, dict):
+            task_spec = None
+
         # Close the motion
         db.update_motion_status(
             self.motion_id,
@@ -789,19 +803,28 @@ class DiscussionDriver:
             decision=decision,
             rationale=summary_data.get("summary", ""),
             action_items=action_item_strings,
+            task_spec=task_spec,
         )
         db.update_motion_state(self.motion_id, "closed")
         db.save_discussion_state(self.motion_id, current_state="closed")
 
         # Create execution tasks from action items — 2.0: parents = the motion
         # itself, so the conclusion auto-injects into each worker's context.
+        # HALF-mode projects hand the adopted motion to the HALF intake bridge
+        # instead: action items must not become execution cards directly.
         created_tasks: list[str] = []
-        if action_items and decision == "adopted":
+        if action_items and decision == "adopted" and self._execution_mode() != "half":
             created_tasks = self._create_execution_tasks(
                 motion_id=self.motion_id,
                 title=title,
                 action_items=action_items,
                 tenant=self._project_tenant(),
+            )
+        elif action_items and decision == "adopted":
+            logger.info(
+                "Project '%s' execution_mode=half: skipping automatic execution "
+                "tasks; HALF intake handles motion %s",
+                self.project_name, self.motion_id,
             )
 
         logger.info(
@@ -824,8 +847,14 @@ class DiscussionDriver:
     #  Helpers                                                           #
     # ------------------------------------------------------------------ #
 
-    def _build_history(self) -> str:
-        """Build a text summary of all messages so far."""
+    def _build_history(self, content_limit: int = 1000,
+                       budget: int | None = None) -> str:
+        """Build a text summary of all messages so far.
+
+        ``budget`` keeps whole messages from the end: the finalize prompt needs
+        the closing rulings, not the opening context. Without it every message
+        is kept (the existing callers slice the result themselves).
+        """
         messages = db.get_messages(self.motion_id)
         if not messages:
             return "(no messages yet)"
@@ -834,8 +863,18 @@ class DiscussionDriver:
             speaker = msg.get("role", "?")
             chair_tag = " [Chair]" if msg.get("is_chair") else ""
             step_type = msg.get("step_type", "speak")
-            content = msg.get("content", "")[:1000]
+            content = msg.get("content", "")[:content_limit]
             lines.append(f"[{speaker}{chair_tag} ({step_type})]: {content}")
+        if budget:
+            kept: list[str] = []
+            used = 0
+            for line in reversed(lines):
+                size = len(line) + 2
+                if kept and used + size > budget:
+                    break
+                kept.append(line)
+                used += size
+            lines = list(reversed(kept))
         return "\n\n".join(lines)
 
     def _infer_stance(self, text: str) -> str:
@@ -934,18 +973,35 @@ class DiscussionDriver:
         messages = db.get_messages(self.motion_id)
         return [m for m in messages if m.get("step_type") == "human_input"]
 
-    def _project_tenant(self) -> str | None:
-        """Resolve the project's kanban tenant (board) for task creation."""
+    def _execution_mode(self) -> str:
+        """Project execution backend: ``agora`` (default) or ``half``.
+
+        ``half`` means adopted motions are converted into HALF tasks by the
+        external intake bridge, so the discussion driver must not create its
+        own scratch execution tasks.
+        """
         if not self.project_name:
-            return None
+            return "agora"
         try:
             from ...project_planner import get_project
-            proj = get_project(self.project_name)
-            if proj and proj.get("board"):
-                return proj["board"]
+            proj = get_project(self.project_name) or {}
+            return str(proj.get("execution_mode") or "agora")
         except Exception:
-            pass
-        return self.project_name
+            return "agora"
+
+    def _project_tenant(self) -> str | None:
+        """Kanban tenant for this project's tasks: ``agora-<project>``.
+
+        Deliberately ignores the project's ``board`` field. That field names
+        the physical kanban board (normally "default"), while every task Agora
+        creates lives in the project's own tenant. Using the board here filed
+        motions and execution tasks under different tenants, so completion
+        checks and stop/completion cleanup could not see them.
+        """
+        if not self.project_name:
+            return None
+        from ...project_planner import agora_board_for
+        return agora_board_for(self.project_name)
 
     def _create_execution_tasks(
         self, motion_id: str, title: str,

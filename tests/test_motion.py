@@ -1,6 +1,7 @@
 """Tests for agora.motion — the 2.0 Kanban-backed structured discussion."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import warnings
@@ -49,6 +50,36 @@ def test_create_and_get_motion(conn, root):
     assert mid in kb.child_ids(c, root)
 
 
+def test_kind_roundtrip(conn, root):
+    c, board = conn
+    plain = motion.create_motion(
+        c, chat_root_id=root, title="plain", participants=["a"], chair="l", tenant=board,
+    )
+    assert motion.get_motion(c, plain)["kind"] == ""
+
+    vote = motion.create_motion(
+        c, chat_root_id=root, title="close vote", participants=["a"], chair="l",
+        tenant=board, kind="decision",
+    )
+    assert motion.get_motion(c, vote)["kind"] == "decision"
+
+
+def test_close_carries_kind_into_result(conn, root):
+    c, board = conn
+    mid = motion.create_motion(
+        c, chat_root_id=root, title="close vote", participants=["a"], chair="l",
+        tenant=board, kind="decision",
+    )
+    motion.add_speech(c, motion_id=mid, role="a", round_num=1, stance="support", content="x")
+
+    motion.close_motion(c, motion_id=mid, decision="adopted", rationale="1:0",
+                        action_items=["archive the evidence"])
+
+    row = c.execute("SELECT result FROM tasks WHERE id=?", (mid,)).fetchone()
+    assert json.loads(row[0])["kind"] == "decision"
+    assert motion.get_motion(c, mid)["kind"] == "decision"
+
+
 def test_speech_and_vote_roundtrip(conn, root):
     c, board = conn
     mid = motion.create_motion(c, chat_root_id=root, title="t", participants=["a", "b"], chair="l", tenant=board)
@@ -80,6 +111,42 @@ def test_close_writes_result_and_done(conn, root):
     assert m["rationale"] == "1:0"
     assert m["action_items"] == ["build table"]
     assert m["state"] == "closed"
+
+
+def test_close_carries_task_spec_into_result(conn, root):
+    """A verbatim 8-key spec survives close_motion unchanged."""
+    c, board = conn
+    mid = motion.create_motion(c, chat_root_id=root, title="t", participants=["a"], chair="l", tenant=board)
+    motion.add_speech(c, motion_id=mid, role="a", round_num=1, stance="support", content="x")
+    spec = {
+        "slug": "stats-stdev",
+        "title": "Add stdev",
+        "goal": "Add a population standard deviation helper.",
+        "acceptance": ["stdev matches statistics.pstdev on six samples."],
+        "verify_cmd": "python3 -m pytest -q",
+        "context": ["src/stats.py"],
+        "paths_allow": ["src/stats.py"],
+        "scope_prefixes": ["src/"],
+    }
+
+    motion.close_motion(c, motion_id=mid, decision="adopted", rationale="ok",
+                        action_items=["do it"], task_spec=spec)
+
+    row = c.execute("SELECT result FROM tasks WHERE id=?", (mid,)).fetchone()
+    assert json.loads(row[0])["task_spec"] == spec
+
+
+def test_close_omits_absent_task_spec(conn, root):
+    """Legacy callers keep the old result shape (no task_spec key)."""
+    c, board = conn
+    mid = motion.create_motion(c, chat_root_id=root, title="t", participants=["a"], chair="l", tenant=board)
+    motion.add_speech(c, motion_id=mid, role="a", round_num=1, stance="support", content="x")
+
+    motion.close_motion(c, motion_id=mid, decision="adopted", rationale="ok",
+                        action_items=["do it"])
+
+    row = c.execute("SELECT result FROM tasks WHERE id=?", (mid,)).fetchone()
+    assert "task_spec" not in json.loads(row[0])
 
 
 def test_zero_step_adopted_guard(conn, root):
