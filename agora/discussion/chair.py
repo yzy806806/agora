@@ -127,7 +127,7 @@ Generate a structured summary. Respond with JSON ONLY:
 {{
   "summary": "<2-3 sentence summary of the discussion>",
   "action_items": [
-    {{"item": "<description>", "owner": "<role>", "depends_on": []}}
+    {{"item": "<description>", "owner": "<participant or role>", "depends_on": [], "acceptance_criteria": ["<observable check>"]}}
   ],
   "confidence": 0.0,
   "decision": "adopted" | "rejected" | "no_consensus"
@@ -136,7 +136,8 @@ Generate a structured summary. Respond with JSON ONLY:
 For action_items:
 - owner must be one of: {participants}
 - depends_on is a list of 1-based indices into action_items (item N must complete before this one)
-- Use [] if no dependency
+- List prerequisites before dependents. Use [] if no dependency.
+- Preserve agreed acceptance conditions and exact names in acceptance_criteria; these are text for verification, not commands to execute.
 
 For decision:
 - "adopted": consensus reached, proceed with the plan

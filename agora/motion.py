@@ -106,6 +106,8 @@ def get_motion(conn, motion_id: str) -> Optional[dict[str, Any]]:
     if task is None:
         return None
     meta = get_motion_meta(conn, motion_id)
+    if not meta and not (task.title or "").startswith(MOTION_TITLE_PREFIX):
+        return None
     return {
         "id": motion_id,
         "title": (task.title or "").removeprefix(MOTION_TITLE_PREFIX),
@@ -114,10 +116,12 @@ def get_motion(conn, motion_id: str) -> Optional[dict[str, Any]]:
         "decision": _decision_from_result(task.result),
         "rationale": _rationale_from_result(task.result),
         "action_items": _action_items_from_result(task.result),
+        "action_specs": _result_field(task.result, "action_specs") or [],
+        "created_tasks": _result_field(task.result, "created_tasks") or [],
         "participants": meta.get("participants", []),
         "chair": meta.get("chair", ""),
         "max_steps": meta.get("max_steps", 30),
-        "state": meta.get("state", "discussing"),
+        "state": "closed" if task.status == "done" else meta.get("state", "discussing"),
         "step_count": meta.get("step_count", 0),
         "source": meta.get("source", "user"),
         "source_task_id": meta.get("source_task_id", ""),
@@ -174,7 +178,7 @@ def add_speech(
     stance = stance if stance in _STANCES else "neutral"
     if step_type == "proposal":
         msg_type = "proposal"
-    elif step_type in ("guidance", "vote_call", "dispatch", "investigation", "human_input"):
+    elif step_type in ("opening", "guidance", "vote_call", "dispatch", "investigation", "human_input"):
         msg_type = step_type
     else:
         msg_type = "opinion"
@@ -209,6 +213,8 @@ def add_vote(
         "role": role,
         "value": vote,
         "reason": reason,
+        "step_type": "vote",
+        "content": f"Vote: {vote} — {reason}",
         "confidence": confidence,
         "motion": motion_id,
     }, ensure_ascii=False)
@@ -225,7 +231,8 @@ def get_speeches(conn, motion_id: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for c in kb.list_comments(conn, motion_id):
         p = _chat.parse_message(c.body)
-        if p is None or p.get("type") not in ("proposal", "opinion"):
+        if (p is None or p.get("type") not in ("proposal", "opinion")
+                or p.get("is_chair") or p.get("step_type", "speak") not in ("proposal", "speak")):
             continue
         p["comment_id"] = c.id
         p["created_at"] = c.created_at
@@ -271,62 +278,43 @@ def close_motion(
     motion_id: str,
     decision: str,
     rationale: str = "",
-    action_items: Optional[list[str]] = None,
-) -> None:
-    """Write the conclusion into task.result and complete the motion task.
+    action_items: Optional[list] = None,
+    dispatch: bool = False,
+    assignee_map: Optional[dict[str, str]] = None,
+) -> dict:
+    """Commit the guarded decision, graph and receipt together; first close wins."""
+    import time
+    from .execution import action_specs, motion_to_tasks
 
-    Enforces the 1.x storage guard: 'adopted' requires at least one speech or
-    vote — otherwise the decision is downgraded to 'error' so a never-discussed
-    motion can never be marked adopted.
-    """
-    speeches = get_speeches(conn, motion_id)
-    votes = get_votes(conn, motion_id)
-    if decision == "adopted" and not speeches and not votes:
-        logger.warning(
-            "close_motion: rejected 'adopted' for motion %s (no speeches/votes) — downgraded to 'error'",
-            motion_id,
-        )
-        decision = "error"
-        if not rationale:
-            rationale = "Motion closed as 'adopted' but had no discussion; downgraded by storage guard."
-
-    result = json.dumps({
-        "decision": decision,
-        "rationale": rationale,
-        "action_items": action_items or [],
-    }, ensure_ascii=False)
-
-    # Scope the raw flip to a motion this module owns. A bare UPDATE by id
-    # would let any caller close an arbitrary kanban task, bypassing
-    # complete_task's own guards.
-    _task = kb.get_task(conn, motion_id)
-    if _task is None:
-        raise ValueError(f"Motion '{motion_id}' not found")
-    # Either marker identifies a motion: the title prefix every motion is
-    # created with, or the motion-metadata comment this module writes. Accepting
-    # both means a task whose title was edited outside Agora still closes.
-    _title = getattr(_task, "title", "") or ""
-    if not _title.startswith(MOTION_TITLE_PREFIX) and not get_motion_meta(conn, motion_id):
-        raise ValueError(
-            f"Task '{motion_id}' is not an Agora motion "
-            f"(no {MOTION_TITLE_PREFIX!r} title prefix and no motion metadata; "
-            f"title is {_title[:80]!r})"
-        )
-
-    # Direct done-flip: the motion's parent is the chat root (pinned
-    # 'scheduled', never done), so complete_task's parent-satisfied gate would
-    # refuse. Discussions are driven by Agora, not the dispatcher, so bypass
-    # complete_task and write status/result/completed_at directly.
-    import time as _time
-    now = int(_time.time())
-    conn.execute(
-        "UPDATE tasks SET status='done', result=?, completed_at=? WHERE id=?",
-        (result, now, motion_id),
-    )
-    conn.commit()
-    kb._append_event(conn, motion_id, "completed", {"decision": decision, "summary": rationale[:400] or None})
-
-    _set_meta(conn, motion_id, state="closed")
+    with kb.write_txn(conn):
+        task = kb.get_task(conn, motion_id)
+        if task is None:
+            raise ValueError(f"Motion {motion_id!r} not found")
+        if not (task.title or "").startswith(MOTION_TITLE_PREFIX) and not get_motion_meta(conn, motion_id):
+            raise ValueError(f"Task {motion_id!r} is not an Agora motion")
+        if task.status == "done":
+            # A manual close or another driver may have won while the chair spoke.
+            return {"decision": _decision_from_result(task.result), "rationale": _rationale_from_result(task.result),
+                    "action_specs": _result_field(task.result, "action_specs") or [],
+                    "created_tasks": _result_field(task.result, "created_tasks") or []}
+        if task.status == "archived":
+            raise ValueError("Cannot close an archived motion")
+        if decision == "adopted" and not get_speeches(conn, motion_id) and not get_votes(conn, motion_id):
+            decision, rationale = "error", "Cannot adopt: no participant speech or vote was recorded."
+        specs = action_specs([] if action_items is None else action_items)
+        result = {"decision": decision, "rationale": rationale, "action_items": [s["item"] for s in specs],
+                  "action_specs": specs, "created_tasks": []}
+        # The scheduled channel parent never completes. Finish only this verified
+        # motion before adding children so Hermes computes their readiness correctly.
+        conn.execute("UPDATE tasks SET status='done', completed_at=? WHERE id=?", (int(time.time()), motion_id))
+        if dispatch and decision == "adopted" and specs:
+            result["created_tasks"] = motion_to_tasks(conn, motion_id=motion_id, action_items=specs,
+                                                     title=(task.title or "").removeprefix(MOTION_TITLE_PREFIX),
+                                                     tenant=task.tenant, assignee_map=assignee_map)
+        conn.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), motion_id))
+        kb._append_event(conn, motion_id, "completed", {"decision": decision, "summary": rationale[:400] or None})
+        _set_meta(conn, motion_id, state="closed")
+        return result
 
 
 def update_state(

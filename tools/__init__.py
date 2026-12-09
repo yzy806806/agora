@@ -283,6 +283,8 @@ def register_all_tools(ctx: Any) -> None:
             "decision": motion.get("decision"),
             "rationale": motion.get("rationale"),
             "action_items": motion.get("action_items", []),
+            "action_specs": motion.get("action_specs", []),
+            "created_tasks": motion.get("created_tasks", []),
             "source": motion.get("source"),
             "source_task_id": motion.get("source_task_id"),
             "closed_at": motion.get("closed_at"),
@@ -365,7 +367,7 @@ def register_all_tools(ctx: Any) -> None:
                 }
 
         try:
-            db.update_motion_status(
+            receipt = db.update_motion_status(
                 motion_id,
                 status="closed",
                 decision=decision,
@@ -375,8 +377,7 @@ def register_all_tools(ctx: Any) -> None:
             # Raised by the storage layer's own ownership guard — report it the
             # way every other rejection from this tool is reported.
             return {"error": str(exc), "code": 400}
-        db.update_motion_state(motion_id, "closed")
-        db.save_discussion_state(motion_id, current_state="closed")
+        decision = receipt["decision"]
 
         # Refresh AGENTS.md so the closed motion is removed from active list
         if motion.get("project"):

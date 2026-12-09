@@ -28,7 +28,28 @@ logger = logging.getLogger(__name__)
 REPLY_MARKER = "DISCUSSION_REPLY:"
 
 # Stderr pattern for session_id (Hermes writes "session_id: <id>" on exit).
-SESSION_ID_PATTERN = re.compile(r"session_id:\s*(\S+)")
+SESSION_ID_PATTERN = re.compile(r"^session_id:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
+_CLI_ERROR = re.compile(r"^(?:[✗❌⚠]\s*)?(?:error:|invalid_params\b|api call failed\b|fatal:|unauthorized\b)", re.I)
+
+
+def _failed_turn(diagnostics: str, returncode: int, session_id: str) -> dict:
+    # Diagnostics can contain the prompt, local paths, or provider credentials.
+    # Return only a classification; never write raw stdout/stderr to the board.
+    text = diagnostics.lower()
+    if re.search(r"(?:session.{0,100}(?:not found|does not exist)|unknown session|no session (?:found|matching))", text):
+        kind, reason = "missing_session", "Resume session not found"
+    elif "profile" in text and ("does not exist" in text or "not found" in text):
+        kind, reason = "missing_profile", "Worker profile not found"
+    elif "invalid_params" in text or "unrecognized arguments" in text:
+        kind, reason = "invalid_params", "Hermes rejected the requested parameters"
+    elif re.search(r"\b(?:429|503)\b|rate.limit", text):
+        kind, reason = "transient", "Provider rate limit or service unavailable"
+    elif re.search(r"unauthori[sz]ed|authorization failed|invalid api key|no inference provider", text):
+        kind, reason = "provider", "Provider not configured or access denied"
+    else:
+        kind, reason = "process", (f"Hermes exited with status {returncode}" if returncode else "Hermes returned no usable response")
+    return {"reply": "", "session_id": session_id, "error": reason, "error_kind": kind}
+
 
 # Toolsets every discussion speaker and chair is spawned with.
 #
@@ -180,11 +201,11 @@ def _run_agent_subprocess(
             "error": f"Agent timed out after {timeout}s",
         }
     except Exception as exc:
-        logger.error("Failed to spawn agent %s: %s", profile_name, exc)
+        logger.error("Failed to start profile %s (%s)", profile_name, type(exc).__name__)
         return {
             "reply": "",
             "session_id": session_id or "",
-            "error": str(exc),
+            "error": f"Unable to launch Hermes ({type(exc).__name__})",
         }
 
     stdout = result.stdout or ""
@@ -196,38 +217,19 @@ def _run_agent_subprocess(
     if sid_match:
         new_session_id = sid_match.group(1)
 
-    # Extract reply after DISCUSSION_REPLY: marker
-    reply = _extract_reply(stdout)
-
-    if not reply:
-        # If no marker found, use the full stdout as fallback
-        reply = stdout.strip()
-        if not reply and stderr:
-            reply = f"[Agent error: {stderr.strip()[:200]}]"
-
-    logger.info(
-        "Agent %s responded (session=%s, reply_len=%d)",
-        profile_name, new_session_id, len(reply),
-    )
-
-    return {
-        "reply": reply,
-        "session_id": new_session_id,
-        "error": None if reply else "Empty response",
-    }
+    text = stdout.strip()
+    marked = REPLY_MARKER in text
+    # Chairs and voters return plain JSON; an explicit marker is not mandatory.
+    reply = _extract_reply(text) if marked else SESSION_ID_PATTERN.sub("", text).strip()
+    stderr_lines = [s.strip() for s in stderr.splitlines() if not SESSION_ID_PATTERN.fullmatch(s.strip())]
+    if (result.returncode or not reply or (not marked and _CLI_ERROR.match(reply))
+            or (not marked and any(s.lower().startswith("invalid_params") for s in stderr_lines))):
+        return _failed_turn("\n".join(stderr_lines) + "\n" + text, result.returncode, new_session_id)
+    return {"reply": reply, "session_id": new_session_id, "error": None}
 
 
 def _is_session_not_found_error(result: dict) -> bool:
-    """Check if the agent failed because the resumed session doesn't exist."""
-    if result.get("error") and "session" in result["error"].lower():
-        return True
-    reply = result.get("reply", "")
-    if reply and "session not found" in reply.lower():
-        return True
-    # Empty reply with session-related error
-    if not reply and result.get("error") and "not found" in result["error"].lower():
-        return True
-    return False
+    return result.get("error_kind") == "missing_session"
 
 
 def spawn_chair_speak(

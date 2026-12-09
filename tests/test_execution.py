@@ -56,8 +56,8 @@ def test_motion_to_tasks_dependency_order(conn, root):
     ]
     tasks = execution.motion_to_tasks(c, motion_id=mid, action_items=items, title="t", tenant=board)
     assert len(tasks) == 2
-    # Task 2 depends on task 1.
-    assert kb.parent_ids(c, tasks[1]) == [tasks[0]]
+    # Task 2 needs BOTH the prerequisite and the original decision.
+    assert set(kb.parent_ids(c, tasks[1])) == {tasks[0], mid}
 
 
 def test_blocked_to_motion_context_bridge(conn, root):

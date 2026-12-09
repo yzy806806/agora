@@ -34,9 +34,7 @@ from .utils import (
     get_hermes_root,
     find_hermes_binary,
     now_iso,
-    patch_config_model,
     safe_name,
-    ensure_in_place_compression,
 )
 from .worker_templates import TEMPLATES, get_template, render_soul, list_templates
 
@@ -148,19 +146,23 @@ def create_worker(
     # shape. Both halves matter: an empty skills/ alone would be re-seeded by
     # the next `hermes update`, and the marker alone would leave the inherited
     # tree in place.
-    if not clone_from:
-        _drop_cloned_skills(profile_dir)
+    if not profile_dir.is_dir() or profile_dir.is_symlink():
+        return {"error": f"Hermes did not create a local profile directory for {name!r}; worker not registered."}
 
-    # Step 1b: Ensure compression.in_place: true so session IDs don't change
-    # on context compression — --resume <session_id> always works.
-    ensure_in_place_compression(profile_dir / "config.yaml")
-
-    # Step 1c: Inject skills.external_dirs so the worker can read global
-    # shared skills (~/.hermes/skills/) while keeping its own profile-local
-    # skills/ directory for skills it creates via skill_manage.
-    # Without this, a worker spawned with -p <profile> would only see its
-    # own (nearly empty) skills/ dir and be blind to the 40+ shared skills.
-    _inject_external_skills(profile_dir / "config.yaml", profiles_root.parent)
+    # One atomic config change. Do not register a worker whose permissions or
+    # model differ from the requested ones. Never delete a partially created
+    # profile behind core's back: expose it so the operator can inspect it.
+    from .profile_config import configure_worker
+    effective_model = model or (template.get("model") if template else None)
+    try:
+        if not clone_from:
+            _drop_cloned_skills(profile_dir)
+        configure_worker(profile_dir / "config.yaml", model=effective_model,
+                         shared_skills=str(profiles_root.parent / "skills"),
+                         toolsets=template.get("toolsets") if template else None)
+    except (OSError, ValueError) as exc:
+        return {"error": f"Profile '{name}' created but not registered: {exc}. "
+                         "Inspect it with hermes profile show before retrying."}
 
     # Step 1d: Link global plugins into the profile's plugins/ directory.
     # Workers spawned with -p <profile> have HERMES_HOME pointing at their
@@ -174,9 +176,11 @@ def create_worker(
         soul_path = profile_dir / "SOUL.md"
         soul_content = render_soul(template, name)
         try:
-            soul_path.write_text(soul_content)
+            if soul_path.is_symlink():
+                soul_path.unlink()
+            soul_path.write_text(soul_content, encoding="utf-8")
         except Exception as exc:
-            logger.warning("Failed to write SOUL.md for %s: %s", name, exc)
+            return {"error": f"Profile {name!r} created but not registered: could not write its role identity ({type(exc).__name__})."}
     else:
         # Role 'custom': the caller writes SOUL.md (Step 2 note above). Core's
         # clone brought the source profile's SOUL.md along, so drop it: until the
@@ -186,13 +190,7 @@ def create_worker(
         except FileNotFoundError:
             pass  # nothing was cloned to drop
         except OSError as exc:
-            # Not silent: a copy left behind means the worker answers in the
-            # operator's voice until the caller writes its own SOUL.md.
-            logger.warning(
-                "Failed to drop the cloned SOUL.md for %s: %s — until the "
-                "caller writes one, this worker may speak as the operator.",
-                name, exc,
-            )
+            return {"error": f"Profile {name!r} created but not registered: inherited role identity could not be removed ({type(exc).__name__})."}
 
     # Step 3: Ensure memories/MEMORY.md exists (Hermes memory tool reads/writes here)
     # NOTE: Hermes v0.18 memory tool uses <profile>/memories/MEMORY.md, NOT <profile>/MEMORY.md
@@ -223,19 +221,6 @@ def create_worker(
         _seed_agora_skill(skills_dir)
     except Exception as exc:
         logger.warning("Failed to create skills dir for %s: %s", name, exc)
-
-    # Step 6: Override model if specified or from template
-    effective_model = model or (template.get("model") if template else None)
-    if effective_model:
-        patch_config_model(profile_dir / "config.yaml", effective_model)
-
-    # Step 6b: Write toolsets from template into config.yaml
-    # The template defines which toolsets each role needs. Without this,
-    # workers inherit the global config's toolsets (usually hermes-cli = everything),
-    # including browser, tts, vision, computer_use etc. that they don't need.
-    template_toolsets = template.get("toolsets") if template else None
-    if template_toolsets:
-        _patch_config_toolsets(profile_dir / "config.yaml", template_toolsets)
 
     # Step 7: Register in the worker registry
     is_leader = template.get("is_leader", False) if template else False
@@ -297,15 +282,9 @@ def remove_worker(name: str, delete_profile: bool = True) -> dict:
                 env={**os.environ, "HERMES_HOME": str(profiles_root.parent)},
             )
             if result.returncode != 0:
-                # Fallback: manually remove the directory
-                profile_dir = profiles_root / name
-                if profile_dir.exists():
-                    shutil.rmtree(profile_dir, ignore_errors=True)
-        except Exception as exc:
-            logger.warning("Failed to delete profile via CLI: %s, removing dir directly", exc)
-            profile_dir = profiles_root / name
-            if profile_dir.exists():
-                shutil.rmtree(profile_dir, ignore_errors=True)
+                return {"error": f"Hermes refused to delete profile {name!r}; worker registration retained."}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"error": f"Profile deletion unconfirmed ({type(exc).__name__}); worker registration retained."}
 
     # Remove from registry
     wf.unlink()
@@ -436,28 +415,6 @@ def _seed_agora_skill(skills_dir: Path) -> None:
         logger.info("Seeded agora-awareness skill to %s", dest)
 
 
-def _patch_config_toolsets(config_path: Path, toolsets: list[str]) -> None:
-    """Write toolsets into the profile's config.yaml platform_toolsets.cli.
-
-    This overrides the global config's toolsets (usually 'hermes-cli' which
-    includes everything) with only the toolsets the role needs.
-    """
-    try:
-        import yaml
-        with open(config_path) as f:
-            cfg = yaml.safe_load(f)
-        if cfg is None:
-            cfg = {}
-        if "platform_toolsets" not in cfg:
-            cfg["platform_toolsets"] = {}
-        cfg["platform_toolsets"]["cli"] = toolsets
-        with open(config_path, "w") as f:
-            yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
-        logger.info("Wrote toolsets %s to %s", toolsets, config_path)
-    except Exception as exc:
-        logger.warning("Failed to patch toolsets in %s: %s", config_path, exc)
-
-
 NO_BUNDLED_SKILLS_MARKER = ".no-bundled-skills"
 _NO_BUNDLED_SKILLS_TEXT = (
     "This profile opted out of bundled-skill seeding (`hermes profile create --no-skills`).\n"
@@ -505,67 +462,19 @@ def _drop_cloned_skills(profile_dir: Path) -> None:
     that profile as it is, skills included, so its tree is left untouched.
     """
     skills_dir = profile_dir / "skills"
-    if skills_dir.is_dir():
+    if skills_dir.is_symlink():
+        # Remove the clone's link, never walk the source profile's skill tree.
+        skills_dir.unlink()
+    elif skills_dir.is_dir():
         for child in skills_dir.iterdir():
-            try:
-                if child.is_dir() and not child.is_symlink():
-                    # Not ignore_errors: a half-removed tree would otherwise pass
-                    # for a clean one, and this profile is supposed to see only
-                    # its own skills plus the shared external dirs.
-                    shutil.rmtree(child)
-                else:
-                    child.unlink()
-            except OSError as exc:
-                # Not fatal — the worker runs fine with inherited skills — but
-                # say so rather than implying a clean profile-local tree.
-                logger.warning("Could not remove cloned skill %s: %s", child, exc)
-
-    try:
-        (profile_dir / NO_BUNDLED_SKILLS_MARKER).write_text(_NO_BUNDLED_SKILLS_TEXT)
-    except OSError as exc:
-        logger.warning(
-            "Could not write %s for %s: %s — the next `hermes update` may "
-            "re-seed bundled skills into this worker.",
-            NO_BUNDLED_SKILLS_MARKER, profile_dir.name, exc,
-        )
-
-
-def _inject_external_skills(config_path: Path, hermes_root: Path) -> None:
-    """Inject skills.external_dirs into the profile's config.yaml.
-
-    Workers spawned with -p <profile> have HERMES_HOME pointing at their
-    profile directory, so ``get_skills_dir()`` returns the profile-local
-    skills/ dir (nearly empty for new workers).  By adding the global
-    ~/.hermes/skills/ as an external dir, workers can read all shared
-    skills while keeping their own skills/ dir for personal skills they
-    create via skill_manage.
-    """
-    try:
-        import yaml
-
-        with open(config_path, "r") as f:
-            cfg = yaml.safe_load(f)
-        if not isinstance(cfg, dict):
-            return
-
-        skills_cfg = cfg.get("skills")
-        if not isinstance(skills_cfg, dict):
-            skills_cfg = {}
-
-        global_skills = str(hermes_root / "skills")
-        ext_dirs = skills_cfg.get("external_dirs", [])
-        if not isinstance(ext_dirs, list):
-            ext_dirs = []
-        if global_skills not in ext_dirs:
-            ext_dirs.append(global_skills)
-            skills_cfg["external_dirs"] = ext_dirs
-            cfg["skills"] = skills_cfg
-
-            with open(config_path, "w") as f:
-                yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
-            logger.info("Injected skills.external_dirs=%s into %s", ext_dirs, config_path)
-    except Exception as exc:
-        logger.warning("Failed to inject external_dirs into %s: %s", config_path, exc)
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    marker = profile_dir / NO_BUNDLED_SKILLS_MARKER
+    if marker.is_symlink():
+        marker.unlink()
+    marker.write_text(_NO_BUNDLED_SKILLS_TEXT, encoding="utf-8")
 
 
 def _link_global_plugins(profile_dir: Path, hermes_root: Path) -> None:

@@ -23,72 +23,63 @@ from .kanban_compat import kanban_db as kb
 logger = logging.getLogger(__name__)
 
 
-def motion_to_tasks(
-    conn,
-    *,
-    motion_id: str,
-    action_items: list[Any],
-    title: str,
-    tenant: Optional[str] = None,
-    assignee_map: Optional[dict[str, str]] = None,
-) -> list[str]:
-    """Create execution tasks from a motion's action items.
+def action_specs(items: list) -> list[dict]:
+    """Normalise old string actions and structured actions before writing any cards."""
+    if not isinstance(items, list):
+        raise ValueError("action_items must be a list")
+    specs = []
+    for index, source in enumerate(items, 1):
+        spec = {"item": source} if isinstance(source, str) else source
+        if not isinstance(spec, dict) or not isinstance(spec.get("item"), str) or not spec["item"].strip():
+            raise ValueError(f"Action {index} needs a non-empty item")
+        deps = spec.get("depends_on", [])
+        if not isinstance(deps, list) or any(type(n) is not int or not 1 <= n < index for n in deps):
+            raise ValueError(f"Action {index} dependencies must refer to earlier items (1-based)")
+        criteria = spec.get("acceptance_criteria", [])
+        if isinstance(criteria, str):
+            criteria = [criteria]
+        if not isinstance(criteria, list) or any(not isinstance(x, str) for x in criteria):
+            raise ValueError(f"Action {index} acceptance_criteria must be text or a list of text")
+        owner = spec.get("owner") or ""
+        if not isinstance(owner, str):
+            raise ValueError(f"Action {index} owner must be text")
+        specs.append({"item": spec["item"], "owner": owner.strip(), "depends_on": list(dict.fromkeys(deps)),
+                      "acceptance_criteria": [x for x in criteria if x.strip()]})
+    return specs
 
-    Each task's parent is the motion task, so the motion's conclusion (written
-    to ``task.result`` by close_motion) is auto-injected into the worker's
-    context via parent handoff. ``action_items`` may be plain strings or dicts
-    with ``{item, owner, depends_on}`` (matching 1.x's summary format).
+
+def motion_to_tasks(conn, *, motion_id: str, action_items: list[Any], title: str,
+                    tenant: Optional[str] = None, assignee_map: Optional[dict[str, str]] = None) -> list[str]:
+    """Create one dependency graph. Keep the motion as a direct parent of *every* card.
+
+    The enclosing write transaction serialises core's lookup-before-insert across
+    callers. Identity is the immutable motion + 1-based action index, not its title.
+    Looking up archived cards too prevents a retry from resurrecting finished work.
     """
-    if not action_items:
-        return []
-    assignee_map = assignee_map or {}
-    created: dict[int, str] = {}
-    out: list[str] = []
-
-    for idx, ai in enumerate(action_items):
-        if isinstance(ai, dict):
-            item_title = str(ai.get("item") or ai).strip()
-            owner = str(ai.get("owner") or "").strip()
-            depends_on = ai.get("depends_on", []) or []
-        else:
-            item_title = str(ai).strip()
-            owner = ""
-            depends_on = []
-        if not item_title:
-            continue
-
-        # Resolve owner → assignee (role name → worker profile), via map or
-        # direct role name.
-        assignee = assignee_map.get(owner, owner) if owner else None
-
-        # Dependencies: numeric deps refer to previously created items.
-        parent_ids: list[str] = []
-        for dep in depends_on:
-            dep_idx = dep - 1 if isinstance(dep, int) else None
-            if dep_idx is not None and dep_idx in created:
-                parent_ids.append(created[dep_idx])
-        # Default parent is the motion itself — the context bridge.
-        if not parent_ids:
-            parent_ids = [motion_id]
-
-        task_id = kb.create_task(
-            conn,
-            title=item_title[:200],
-            body=(
-                f"From Agora discussion: {title}\n"
-                f"Motion: {motion_id}\n"
-                f"Action item {idx + 1}/{len(action_items)}: {item_title}"
-            ),
-            assignee=assignee,
-            workspace_kind="scratch",
-            parents=parent_ids,
-            tenant=tenant,
-        )
-        created[idx] = task_id
-        out.append(task_id)
-        logger.info("motion→task: %s (%s)", task_id, item_title[:60])
-
-    return out
+    specs = action_specs(action_items)
+    made: list[str] = []
+    with kb.write_txn(conn, allow_nested=True):
+        parent = kb.get_task(conn, motion_id)
+        if parent is None or (tenant is not None and parent.tenant != tenant):
+            raise ValueError("Execution motion is missing or belongs to a different tenant")
+        for index, spec in enumerate(specs, 1):
+            key = f"agora:action:{motion_id}:{index}"
+            existing = conn.execute("SELECT id, tenant FROM tasks WHERE idempotency_key = ?", (key,)).fetchone()
+            if existing is not None:
+                if existing["tenant"] != parent.tenant or motion_id not in kb.parent_ids(conn, existing["id"]):
+                    raise ValueError("Conflicting action identity on this board")
+                made.append(existing["id"])
+                continue
+            owner = spec["owner"]
+            body = f"From Agora discussion: {title}\nMotion: {motion_id}\nAction {index}/{len(specs)}: {spec['item']}"
+            if spec["acceptance_criteria"]:
+                body += "\n\nAcceptance criteria:\n" + "\n".join("- " + x for x in spec["acceptance_criteria"])
+            made.append(kb.create_task(conn, title=spec["item"][:200], body=body,
+                                       assignee=(assignee_map or {}).get(owner, owner) or None,
+                                       workspace_kind="scratch", tenant=parent.tenant,
+                                       parents=[motion_id, *(made[i - 1] for i in spec["depends_on"])],
+                                       idempotency_key=key))
+    return made
 
 
 def blocked_to_motion(

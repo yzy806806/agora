@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,103 +135,15 @@ def now_iso() -> str:
 
 
 def patch_config_model(config_path: Path, model: str) -> None:
-    """Patch the model field in a profile's config.yaml.
-
-    Handles both formats:
-    - New (dict): ``model:\\n  default: <name>``
-    - Old (flat string): ``model: <name>``
-
-    If the old flat format is found, it is upgraded to the new dict format
-    so Hermes can resolve the provider and base_url from custom_providers.
-
-    Uses structured yaml.safe_load/safe_dump — not regex — so comments,
-    anchors, and non-model fields are preserved.
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-    try:
-        import yaml
-        with open(config_path) as f:
-            cfg = yaml.safe_load(f)
-        if cfg is None:
-            cfg = {}
-        if not isinstance(cfg, dict):
-            logger.warning("patch_config_model: config at %s is not a dict, skipping", config_path)
-            return
-
-        model_cfg = cfg.get("model")
-        if isinstance(model_cfg, dict):
-            # New dict format — just update the default
-            if model_cfg.get("default") != model:
-                model_cfg["default"] = model
-                cfg["model"] = model_cfg
-                with open(config_path, "w") as f:
-                    yaml.safe_dump(cfg, f, default_flow_style=False, allow_unicode=True)
-                logger.info("patch_config_model: set model.default=%s (dict format)", model)
-            return
-
-        # Old flat format or missing — upgrade to dict format
-        cfg["model"] = {"default": model}
-        with open(config_path, "w") as f:
-            yaml.safe_dump(cfg, f, default_flow_style=False, allow_unicode=True)
-        logger.info("patch_config_model: upgraded model from flat to dict format, default=%s", model)
-    except Exception as exc:
-        logger.warning("patch_config_model failed for %s: %s", config_path, exc)
+    """Set the model without disturbing the cloned provider or other keys."""
+    from .profile_config import configure_worker
+    configure_worker(config_path, model=model, in_place=False)
 
 
 def ensure_in_place_compression(config_path: Path) -> None:
-    """Ensure a profile's config.yaml has compression.in_place: true.
-
-    When Hermes compresses conversation context, ``in_place: true`` ensures
-    the session ID does NOT change — so ``--resume <session_id>`` always
-    works for worker/leader agents that are spawned repeatedly.
-
-    This function:
-      - Reads the config.yaml at ``config_path``
-      - Creates a ``compression`` section if it doesn't exist
-      - Sets ``compression.in_place: true`` if not already set
-      - Writes back only if a change was made
-      - Uses yaml.safe_load / yaml.safe_dump
-      - Swallows errors with a warning log (never crashes the caller)
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-    try:
-        import yaml
-        if not config_path.exists():
-            logger.debug("ensure_in_place_compression: config not found at %s", config_path)
-            return
-
-        with open(config_path) as f:
-            config = yaml.safe_load(f)
-        if config is None:
-            config = {}
-        if not isinstance(config, dict):
-            logger.warning("ensure_in_place_compression: config at %s is not a dict, skipping", config_path)
-            return
-
-        compression = config.get("compression")
-        if compression is None:
-            compression = {}
-        if not isinstance(compression, dict):
-            logger.warning("ensure_in_place_compression: compression section is not a dict, skipping")
-            return
-
-        changed = False
-        if "in_place" not in compression:
-            compression["in_place"] = True
-            changed = True
-        elif compression["in_place"] is not True:
-            compression["in_place"] = True
-            changed = True
-
-        if changed:
-            config["compression"] = compression
-            with open(config_path, "w") as f:
-                yaml.safe_dump(config, f, default_flow_style=False, allow_unicode=True)
-            logger.info("Set compression.in_place=true in %s", config_path)
-    except Exception as exc:
-        logger.warning("ensure_in_place_compression failed for %s: %s", config_path, exc)
+    """Set and verify a profile's compression mode."""
+    from .profile_config import configure_worker
+    configure_worker(config_path)
 
 
 def safe_name(name: str) -> str:
@@ -272,7 +183,8 @@ def parse_json_response(text: str) -> dict | None:
         text = match.group(0)
 
     try:
-        return json.loads(text)
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
     except (json.JSONDecodeError, ValueError):
         return None
 

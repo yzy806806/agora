@@ -1,7 +1,7 @@
 """Tests for agora.utils utility functions."""
 from __future__ import annotations
 
-import yaml
+from hermes_plugins.agora.agora.profile_config import safe_load
 from pathlib import Path
 
 from hermes_plugins.agora.agora.utils import (
@@ -51,7 +51,7 @@ def test_ensure_in_place_compression(tmp_path):
 
     # Read back and verify
     with open(config_path) as f:
-        config = yaml.safe_load(f)
+        config = safe_load(f)
 
     assert "compression" in config
     assert config["compression"].get("in_place") is True

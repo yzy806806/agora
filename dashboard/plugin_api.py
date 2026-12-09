@@ -147,9 +147,8 @@ def get_profile_config(name: str):
         config_path = profile_dir / "config.yaml"
         config = {}
         if config_path.exists():
-            import yaml
-            with open(config_path) as f:
-                config = yaml.safe_load(f) or {}
+            from ..agora.profile_config import read_config
+            config = read_config(config_path)
 
         model_cfg = config.get("model", {})
         if isinstance(model_cfg, str):
@@ -162,7 +161,7 @@ def get_profile_config(name: str):
             model = None
             provider = None
 
-        toolsets = config.get("toolsets", [])
+        toolsets = (config.get("platform_toolsets") or {}).get("cli", config.get("toolsets", []))
         agent_cfg = config.get("agent", {})
         disabled_toolsets = agent_cfg.get("disabled_toolsets", [])
 
@@ -191,11 +190,8 @@ def update_profile_config(name: str, req: UpdateProfileConfigRequest):
             raise HTTPException(status_code=404, detail=f"Profile '{name}' not found")
 
         config_path = profile_dir / "config.yaml"
-        import yaml
-        config = {}
-        if config_path.exists():
-            with open(config_path) as f:
-                config = yaml.safe_load(f) or {}
+        from ..agora.profile_config import read_config, save_config, section
+        config = read_config(config_path) if config_path.exists() else {}
 
         # Update model
         if req.model is not None or req.provider is not None:
@@ -210,7 +206,7 @@ def update_profile_config(name: str, req: UpdateProfileConfigRequest):
 
         # Update toolsets
         if req.enabled_toolsets is not None:
-            config["toolsets"] = req.enabled_toolsets
+            section(config, "platform_toolsets")["cli"] = req.enabled_toolsets
         if req.disabled_toolsets is not None:
             agent_cfg = config.get("agent", {})
             if not isinstance(agent_cfg, dict):
@@ -218,10 +214,9 @@ def update_profile_config(name: str, req: UpdateProfileConfigRequest):
             agent_cfg["disabled_toolsets"] = req.disabled_toolsets
             config["agent"] = agent_cfg
 
-        with open(config_path, "w") as f:
-            yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
-
-        return {"name": name, "updated": True, "config": config}
+        save_config(config_path, config)
+        # Return only the fields this endpoint manages, never the whole profile.
+        return {"name": name, "updated": True, "config": get_profile_config(name)}
     except HTTPException:
         raise
     except Exception as exc:
@@ -273,8 +268,7 @@ def get_profile_skills(name: str):
     skills.disabled are filtered out.
     """
     try:
-        import yaml as _yaml
-        from pathlib import Path as Path
+        from ..agora.profile_config import read_config
 
         profiles_mod = _get_profiles_module()
         profile_dir = profiles_mod.get_profile_dir(name)
@@ -286,8 +280,7 @@ def get_profile_skills(name: str):
         disabled: set[str] = set()
         external_dirs: list[Path] = []
         if config_path.exists():
-            with open(config_path) as f:
-                cfg = _yaml.safe_load(f) or {}
+            cfg = read_config(config_path)
             skills_cfg = cfg.get("skills", {})
             if isinstance(skills_cfg, dict):
                 disabled = set(skills_cfg.get("disabled", []) or [])
@@ -368,6 +361,8 @@ def list_motions(
                     "current_round": m["current_round"],
                     "max_rounds": m["max_rounds"],
                     "decision": m.get("decision"),
+                    "rationale": m.get("rationale", ""),
+                    "created_tasks": m.get("created_tasks", []),
                     "source": m.get("source"),
                     "source_task_id": m.get("source_task_id"),
                     "project": m.get("project", ""),
@@ -403,6 +398,8 @@ def get_motion(motion_id: str):
             "decision": motion.get("decision"),
             "rationale": motion.get("rationale"),
             "action_items": motion.get("action_items", []),
+            "action_specs": motion.get("action_specs", []),
+            "created_tasks": motion.get("created_tasks", []),
             "source": motion.get("source"),
             "chair": motion.get("chair", ""),
             "messages": [

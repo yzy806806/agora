@@ -17,14 +17,12 @@ Flow:
 """
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from ..storage import motions_kanban as db
-from ..utils import get_global_root, parse_json_response
+from ..utils import parse_json_response
 from .agent_spawn import spawn_agent_speak, spawn_chair_speak
 from ...project_planner import project_allows_unattended as _project_allows_unattended
 from .chair import (
@@ -51,6 +49,16 @@ class DiscussionResult:
     steps_completed: int = 0
     votes: list[dict] = field(default_factory=list)
     created_tasks: list[str] = field(default_factory=list)
+
+
+class TurnFailed(RuntimeError):
+    """A failed subprocess is not evidence, an abstention, or a summary."""
+
+
+def _reply(result: dict, role: str) -> str:
+    if result.get("error") or not result.get("reply", "").strip():
+        raise TurnFailed(f"{role}: {result.get('error') or 'empty response'}")
+    return result["reply"]
 
 
 class DiscussionDriver:
@@ -92,10 +100,20 @@ class DiscussionDriver:
 
         Returns a DiscussionResult with the final state.
         """
+        try:
+            return self._run()
+        except TurnFailed as exc:
+            return self._abort(str(exc))
+
+    def _run(self) -> DiscussionResult:
         motion = db.get_motion(self.motion_id)
         if motion is None:
             raise ValueError(f"Motion {self.motion_id} not found")
 
+        if motion["status"] == "closed":
+            return DiscussionResult(self.motion_id, decision=motion["decision"], summary=motion["rationale"],
+                                    action_items=motion["action_specs"], created_tasks=motion["created_tasks"],
+                                    steps_completed=motion["step_count"], votes=db.get_votes(self.motion_id))
         title = motion["title"]
         description = motion.get("description", "")
 
@@ -105,6 +123,8 @@ class DiscussionDriver:
             logger.warning("Motion %s has empty title, aborting", self.motion_id)
             return self._abort("Motion has empty title — nothing to discuss")
 
+        if not self.participants:
+            raise TurnFailed("Motion has no participants")
         task_context = self._fetch_task_context(motion.get("source_task_id"))
 
         logger.info(
@@ -128,8 +148,7 @@ class DiscussionDriver:
 
         # --- Steps 2-N: speak → evaluate → repeat ---
         step = 0
-        consecutive_failures = 0
-        MAX_CONSECUTIVE_FAILURES = 3
+        concluded = False
         # Track how many times the same speaker has spoken consecutively
         # (prevents infinite "your response was truncated, try again" loops)
         last_speaker = None
@@ -178,8 +197,6 @@ class DiscussionDriver:
             reply = self._speaker_speak(
                 speaker, title, description, guidance, task_context,
             )
-            if not reply:
-                reply = f"[{speaker} could not respond]"
 
             db.add_message(
                 motion_id=self.motion_id,
@@ -199,9 +216,7 @@ class DiscussionDriver:
             # 2b: Chair evaluates
             action = self._chair_evaluate(title, step)
             if action is None:
-                # Chair failed; force close
-                logger.warning("Chair evaluation failed at step %d, forcing close", step)
-                break
+                raise TurnFailed("Chair returned an invalid evaluation")
 
             db.add_message(
                 motion_id=self.motion_id,
@@ -222,6 +237,7 @@ class DiscussionDriver:
                     )
                     continue
                 logger.info("Chair called close at step %d", step)
+                concluded = True
                 break
             elif next_action == "vote":
                 if step < self.min_steps:
@@ -232,6 +248,7 @@ class DiscussionDriver:
                     continue
                 logger.info("Chair called vote at step %d", step)
                 self._run_voting(title)
+                concluded = True
                 break
             elif next_action == "dispatch":
                 # Chair sends a participant to investigate (web search, read
@@ -254,26 +271,6 @@ class DiscussionDriver:
                     reply = self._investigator_speak(
                         investigator, title, dispatch_task,
                     )
-                    if not reply or reply.startswith("["):
-                        # Investigation failed (empty reply or error placeholder)
-                        reply = f"[{investigator} could not complete the investigation]"
-                        consecutive_failures += 1
-                        logger.warning(
-                            "Dispatch to %s failed (%d/%d consecutive)",
-                            investigator, consecutive_failures,
-                            MAX_CONSECUTIVE_FAILURES,
-                        )
-                        # Clear the worker's session so the next spawn creates a fresh one
-                        self._clear_worker_session(investigator)
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                            logger.error(
-                                "Max consecutive dispatch failures (%d) reached, "
-                                "forcing vote",
-                                MAX_CONSECUTIVE_FAILURES,
-                            )
-                            break
-                    else:
-                        consecutive_failures = 0  # reset on success
                     db.add_message(
                         motion_id=self.motion_id,
                         role=investigator,
@@ -305,7 +302,7 @@ class DiscussionDriver:
         # --- Finalize: summary + task creation ---
         # If we exited the loop due to max_steps (not because the chair called
         # close or vote), force a formal vote before finalizing.
-        if step >= self.max_steps and step > 0:
+        if step >= self.max_steps and step > 0 and not concluded:
             logger.info("Max steps (%d) reached, forcing vote", self.max_steps)
             self._run_forced_vote(title)
 
@@ -331,11 +328,7 @@ class DiscussionDriver:
             timeout=self.chair_timeout,
             allow_unattended=self.allow_unattended,
         )
-        if result.get("error"):
-            logger.error("Chair open failed: %s", result["error"])
-            return None
-
-        data = parse_json_response(result["reply"])
+        data = parse_json_response(_reply(result, self.chair_profile))
         if data is None:
             # Retry with a stronger JSON instruction
             logger.warning("Chair open returned non-JSON, retrying: %s", result["reply"][:200])
@@ -350,10 +343,7 @@ class DiscussionDriver:
                 timeout=self.chair_timeout,
                 allow_unattended=self.allow_unattended,
             )
-            if result.get("error"):
-                logger.error("Chair open retry failed: %s", result["error"])
-                return None
-            data = parse_json_response(result["reply"])
+            data = parse_json_response(_reply(result, self.chair_profile))
             if data is None:
                 logger.error("Chair open retry still non-JSON: %s", result["reply"][:200])
                 return None
@@ -391,11 +381,7 @@ class DiscussionDriver:
             timeout=self.chair_timeout,
             allow_unattended=self.allow_unattended,
         )
-        if result.get("error"):
-            logger.error("Chair evaluate failed: %s", result["error"])
-            return None
-
-        data = parse_json_response(result["reply"])
+        data = parse_json_response(_reply(result, self.chair_profile))
         if data is None:
             # Retry with a stronger JSON instruction
             logger.warning("Chair evaluate returned non-JSON, retrying")
@@ -410,13 +396,7 @@ class DiscussionDriver:
                 timeout=self.chair_timeout,
                 allow_unattended=self.allow_unattended,
             )
-            if result.get("error"):
-                logger.error("Chair evaluate retry failed: %s", result["error"])
-                return {"action": "close", "reason": "Chair evaluate failed after retry"}
-            data = parse_json_response(result["reply"])
-            if data is None:
-                logger.warning("Chair evaluate retry still non-JSON, defaulting to close")
-                return {"action": "close", "reason": "Chair returned non-JSON after retry, forcing close"}
+            data = parse_json_response(_reply(result, self.chair_profile))
         return data
 
     # ------------------------------------------------------------------ #
@@ -427,75 +407,10 @@ class DiscussionDriver:
         self, speaker: str, title: str, description: str,
         guidance: str, task_context: str,
     ) -> str:
-        """Spawn a worker agent to speak in the discussion.
-
-        Retries up to 10 times on API 429 / rate-limit errors before giving up.
-        """
-        max_retries = 10
-        for attempt in range(max_retries):
-            history = self._build_history()
-            prompt = build_speaker_prompt(
-                role=speaker,
-                title=title,
-                description=description,
-                discussion_history=history,
-                guidance=guidance,
-                task_context=task_context,
-            )
-
-            # Get the worker's session_id for --resume
-            session_id = self._get_worker_session(speaker)
-
-            result = spawn_agent_speak(
-                profile_name=speaker,
-                prompt=prompt,
-                session_id=session_id,
-                workdir=self.workdir,
-                timeout=self.speak_timeout,
-                allow_unattended=self.allow_unattended,
-            )
-
-            # Save the new session_id for future --resume
-            if result.get("session_id"):
-                self._update_worker_session(speaker, result["session_id"])
-
-            reply = result.get("reply", "")
-
-            # Check for API errors (rate limit, authorization failed)
-            # Note: we match full error phrases, not bare "429" — a reply
-            # mentioning "line 429" or "port 429" should NOT trigger retry.
-            reply_lower = reply.lower().strip()
-            is_api_error = (
-                result.get("error")
-                or "api call failed" in reply_lower
-                or "rate limit" in reply_lower
-                or "rate_limit" in reply_lower
-                or "authorization failed" in reply_lower
-                or "http 429" in reply_lower
-                or "http 503" in reply_lower
-            )
-
-            if is_api_error and attempt < max_retries - 1:
-                # API error — wait briefly and retry
-                wait_sec = 10 * (attempt + 1)  # 10s, 20s, 30s
-                logger.warning(
-                    "Speaker %s hit API error (attempt %d/%d), "
-                    "waiting %ds before retry: %s",
-                    speaker, attempt + 1, max_retries, wait_sec,
-                    reply[:100],
-                )
-                import time as _time
-                _time.sleep(wait_sec)
-                # Clear session on error — fresh start may help
-                self._clear_worker_session(speaker)
-                continue
-
-            # Success or final attempt exhausted
-            # If the speaker returned an error placeholder, keep the session
-            # so the next attempt can resume with context.
-            return reply
-
-        return reply  # last attempt's result
+        prompt = build_speaker_prompt(role=speaker, title=title, description=description,
+                                    discussion_history=self._build_history(), guidance=guidance,
+                                    task_context=task_context)
+        return _reply(self._spawn_with_retry(speaker, prompt), speaker)
 
     def _investigator_speak(
         self, investigator: str, title: str, dispatch_task: str,
@@ -539,45 +454,32 @@ class DiscussionDriver:
         if result.get("session_id"):
             self._update_worker_session(investigator, result["session_id"])
 
-        return result.get("reply", "")
+        return _reply(result, investigator)
 
     def _spawn_with_retry(
         self, profile: str, prompt: str,
     ) -> dict:
-        """Spawn an agent with 429 retry protection. Used for voting."""
-        max_retries = 10
-        result = {}
-        for attempt in range(max_retries):
-            session_id = self._get_worker_session(profile)
-            result = spawn_agent_speak(
-                profile_name=profile,
-                prompt=prompt,
-                session_id=session_id,
-                workdir=self.workdir,
-                timeout=self.speak_timeout,
-                allow_unattended=self.allow_unattended,
-            )
-            if result.get("session_id"):
+        """Retry only explicit transient provider failures, never ordinary speech."""
+        import time
+        for attempt in range(10):
+            result = spawn_agent_speak(profile_name=profile, prompt=prompt,
+                                       session_id=self._get_worker_session(profile), workdir=self.workdir,
+                                       timeout=self.speak_timeout, allow_unattended=self.allow_unattended)
+            if not result.get("error") and result.get("session_id"):
                 self._update_worker_session(profile, result["session_id"])
+            if result.get("error_kind") != "transient" or attempt == 9:
+                return result
+            time.sleep(10 * (attempt + 1))
+            self._clear_worker_session(profile)
+        raise AssertionError("unreachable")
 
-            reply = result.get("reply", "")
-            reply_lower = reply.lower().strip()
-            is_api_error = (
-                result.get("error")
-                or "api call failed" in reply_lower
-                or "rate limit" in reply_lower
-                or "rate_limit" in reply_lower
-                or "authorization failed" in reply_lower
-                or "http 429" in reply_lower
-                or "http 503" in reply_lower
-            )
-            if is_api_error and attempt < max_retries - 1:
-                import time as _time
-                _time.sleep(10 * (attempt + 1))
-                self._clear_worker_session(profile)
-                continue
-            return result
-        return result
+    def _cast_vote(self, participant: str, prompt: str) -> dict:
+        data = parse_json_response(_reply(self._spawn_with_retry(participant, prompt), participant))
+        if not data or data.get("vote") not in ("adopt", "reject", "abstain"):
+            raise TurnFailed(f"{participant}: invalid ballot (no vote recorded)")
+        reason = str(data.get("reason") or "")
+        db.add_vote(motion_id=self.motion_id, role=participant, vote=data["vote"], reason=reason)
+        return {"role": participant, "vote": data["vote"], "reason": reason}
 
     # ------------------------------------------------------------------ #
     #  Voting                                                            #
@@ -599,48 +501,17 @@ class DiscussionDriver:
             timeout=self.chair_timeout,
             allow_unattended=self.allow_unattended,
         )
-        if call_result.get("reply"):
-            db.add_message(
-                motion_id=self.motion_id,
-                role=self.chair_profile,
-                round_num=0,
-                stance="neutral",
-                content=call_result["reply"],
-                step_type="vote_call",
-                is_chair=True,
-            )
+        proposal = _reply(call_result, self.chair_profile)
+        db.add_message(motion_id=self.motion_id, role=self.chair_profile, round_num=0,
+                       stance="neutral", content=proposal, step_type="vote_call", is_chair=True)
 
         # Each participant votes (serial)
         votes = []
         for participant in self.participants:
-            vote_prompt = build_vote_prompt(participant, title, history)
+            vote_prompt = build_vote_prompt(participant, title, history + "\nChair proposal: " + proposal)
 
             # Spawn with 429 retry protection
-            result = self._spawn_with_retry(participant, vote_prompt)
-
-            vote_data = parse_json_response(result.get("reply", ""))
-            if vote_data is None:
-                vote_data = {"vote": "abstain", "reason": "No clear vote"}
-
-            vote = vote_data.get("vote", "abstain")
-            reason = vote_data.get("reason", "")
-
-            db.add_vote(
-                motion_id=self.motion_id,
-                role=participant,
-                vote=vote,
-                reason=reason,
-            )
-            votes.append({"role": participant, "vote": vote, "reason": reason})
-
-            db.add_message(
-                motion_id=self.motion_id,
-                role=participant,
-                round_num=0,
-                stance=vote,
-                content=f"Vote: {vote} — {reason}",
-                step_type="vote",
-            )
+            votes.append(self._cast_vote(participant, vote_prompt))
 
         logger.info("Voting complete: %s", votes)
         return votes
@@ -681,55 +552,23 @@ class DiscussionDriver:
             timeout=self.chair_timeout,
             allow_unattended=self.allow_unattended,
         )
-        if call_result.get("reply"):
-            db.add_message(
-                motion_id=self.motion_id,
-                role=self.chair_profile,
-                round_num=0,
-                stance="neutral",
-                content=call_result["reply"],
-                step_type="vote_call",
-                is_chair=True,
-            )
+        proposal = _reply(call_result, self.chair_profile)
+        db.add_message(motion_id=self.motion_id, role=self.chair_profile, round_num=0,
+                       stance="neutral", content=proposal, step_type="vote_call", is_chair=True)
 
         # Each participant votes on the chair's proposal
-        chair_proposal = call_result.get("reply", "")
         votes = []
         for participant in self.participants:
             vote_prompt = (
                 f"You are **{participant}** in an Agora discussion. The chair has "
                 f"proposed the following. Please vote.\n\n"
                 f"## Topic\n{title}\n\n"
-                f"## Chair's Proposal\n{chair_proposal}\n\n"
+                f"## Chair's Proposal\n{proposal}\n\n"
                 f"## Discussion Context\n{history[:8000]}\n\n"
                 f"Cast your vote. Respond with JSON ONLY:\n"
                 f'{{"vote": "adopt" | "reject" | "abstain", "reason": "<1-2 sentences>"}}\n'
             )
-            result = self._spawn_with_retry(participant, vote_prompt)
-
-            vote_data = parse_json_response(result.get("reply", ""))
-            if vote_data is None:
-                vote_data = {"vote": "abstain", "reason": "No clear vote"}
-
-            vote = vote_data.get("vote", "abstain")
-            reason = vote_data.get("reason", "")
-
-            db.add_vote(
-                motion_id=self.motion_id,
-                role=participant,
-                vote=vote,
-                reason=reason,
-            )
-            votes.append({"role": participant, "vote": vote, "reason": reason})
-
-            db.add_message(
-                motion_id=self.motion_id,
-                role=participant,
-                round_num=0,
-                stance=vote,
-                content=f"Vote: {vote} — {reason}",
-                step_type="vote",
-            )
+            votes.append(self._cast_vote(participant, vote_prompt))
 
         logger.info("Forced voting complete: %s", votes)
         return votes
@@ -742,7 +581,7 @@ class DiscussionDriver:
         """Generate summary, create tasks, close motion."""
         db.update_motion_state(self.motion_id, "summarizing")
 
-        history = self._build_history()
+        history = self._build_history(per_message=6000)
         votes = db.get_votes(self.motion_id)
         vote_summary = ""
         if votes:
@@ -751,7 +590,7 @@ class DiscussionDriver:
 
         prompt = CHAIR_SUMMARY_PROMPT.format(
             title=_escape_format(title),
-            discussion_history=history[:6000],
+            discussion_history=history[-18000:],
             vote_summary=vote_summary,
             participants=", ".join(self.participants),
         )
@@ -763,68 +602,32 @@ class DiscussionDriver:
             allow_unattended=self.allow_unattended,
         )
 
-        summary_data: dict[str, Any] = {}
-        if result.get("reply"):
-            summary_data = parse_json_response(result["reply"]) or {}
-
-        if not summary_data:
-            summary_data = {
-                "summary": f"Discussion completed after {motion.get('step_count', 0)} steps.",
-                "action_items": [],
-                "confidence": 0.5,
-                "decision": "no_consensus",
-            }
-
-        decision = summary_data.get("decision", "no_consensus")
-        action_items = summary_data.get("action_items", [])
-        action_item_strings = [
-            ai.get("item", str(ai)) if isinstance(ai, dict) else str(ai)
-            for ai in action_items
-        ]
-
-        # Close the motion
-        db.update_motion_status(
-            self.motion_id,
-            status="closed",
-            decision=decision,
-            rationale=summary_data.get("summary", ""),
-            action_items=action_item_strings,
-        )
-        db.update_motion_state(self.motion_id, "closed")
-        db.save_discussion_state(self.motion_id, current_state="closed")
-
-        # Create execution tasks from action items — 2.0: parents = the motion
-        # itself, so the conclusion auto-injects into each worker's context.
-        created_tasks: list[str] = []
-        if action_items and decision == "adopted":
-            created_tasks = self._create_execution_tasks(
-                motion_id=self.motion_id,
-                title=title,
-                action_items=action_items,
-                tenant=self._project_tenant(),
-            )
-
-        logger.info(
-            "Discussion finalized: motion=%s decision=%s tasks=%d",
-            self.motion_id, decision, len(created_tasks),
-        )
-
-        return DiscussionResult(
-            motion_id=self.motion_id,
-            decision=decision,
-            summary=summary_data.get("summary", ""),
-            action_items=action_items,
-            confidence=summary_data.get("confidence", 0.0),
-            steps_completed=motion.get("step_count", 0),
-            votes=votes,
-            created_tasks=created_tasks,
-        )
+        summary = parse_json_response(_reply(result, self.chair_profile))
+        if not summary or summary.get("decision") not in ("adopted", "rejected", "no_consensus"):
+            raise TurnFailed("Chair returned an invalid decision")
+        if not isinstance(summary.get("summary"), str) or not summary["summary"].strip():
+            raise TurnFailed("Chair returned no decision rationale")
+        from ..execution import action_specs
+        try:
+            specs = action_specs(summary.get("action_items", []))
+            owners = self._assignees(specs) if summary["decision"] == "adopted" else {}
+            receipt = db.update_motion_status(self.motion_id, status="closed", decision=summary["decision"],
+                                              rationale=summary["summary"], action_items=specs,
+                                              dispatch=True, assignee_map=owners)
+        except ValueError as exc:
+            raise TurnFailed(f"Invalid decision handoff: {exc}") from exc
+        # Database failures propagate; an open motion may be retried. A different
+        # finalizer may have won, so report the persisted decision, not the proposal.
+        return DiscussionResult(motion_id=self.motion_id, decision=receipt["decision"], summary=receipt["rationale"],
+                                action_items=receipt["action_specs"], votes=votes, created_tasks=receipt["created_tasks"],
+                                steps_completed=(db.get_motion(self.motion_id) or {}).get("step_count", 0),
+                                confidence=summary.get("confidence", 0.0))
 
     # ------------------------------------------------------------------ #
     #  Helpers                                                           #
     # ------------------------------------------------------------------ #
 
-    def _build_history(self) -> str:
+    def _build_history(self, per_message: int = 1000) -> str:
         """Build a text summary of all messages so far."""
         messages = db.get_messages(self.motion_id)
         if not messages:
@@ -834,7 +637,10 @@ class DiscussionDriver:
             speaker = msg.get("role", "?")
             chair_tag = " [Chair]" if msg.get("is_chair") else ""
             step_type = msg.get("step_type", "speak")
-            content = msg.get("content", "")[:1000]
+            content = msg.get("content", "")
+            if len(content) > per_message:
+                half = per_message // 2
+                content = content[:half] + " […] " + content[-half:]
             lines.append(f"[{speaker}{chair_tag} ({step_type})]: {content}")
         return "\n\n".join(lines)
 
@@ -934,76 +740,31 @@ class DiscussionDriver:
         messages = db.get_messages(self.motion_id)
         return [m for m in messages if m.get("step_type") == "human_input"]
 
-    def _project_tenant(self) -> str | None:
-        """Resolve the project's kanban tenant (board) for task creation."""
-        if not self.project_name:
-            return None
-        try:
-            from ...project_planner import get_project
-            proj = get_project(self.project_name)
-            if proj and proj.get("board"):
-                return proj["board"]
-        except Exception:
-            pass
-        return self.project_name
-
-    def _create_execution_tasks(
-        self, motion_id: str, title: str,
-        action_items: list, tenant: str | None,
-    ) -> list[str]:
-        """Create execution tasks from discussion action items (2.0).
-
-        Parents = the motion task, so the conclusion auto-injects via Hermes'
-        parent handoff. Owner→assignee role resolution is delegated to the
-        execution converter's assignee_map; here we resolve role names through
-        the project's team, falling back to the raw owner name.
-        """
-        from .. import execution as _ex
-        from ..kanban_compat import kanban_db as _kdb
-
-        # Resolve owner (role name) → worker profile via the team, when a team
-        # is bound to the project.
-        assignee_map: dict[str, str] = {}
-        if self.project_name:
-            try:
-                from ..team_manager import get_team_for_project, get_team, get_assignee_for_role
-                from ...project_planner import get_project
-                team = get_team_for_project(self.project_name)
-                if not team:
-                    proj = get_project(self.project_name)
-                    if proj and proj.get("team"):
-                        team = get_team(proj["team"])
-                if team:
-                    for ai in action_items:
-                        if isinstance(ai, dict):
-                            owner = str(ai.get("owner") or "").strip()
-                            if owner and owner not in assignee_map:
-                                picked = get_assignee_for_role(team["name"], owner)
-                                if picked:
-                                    assignee_map[owner] = picked
-            except Exception as exc:
-                logger.debug("assignee_map resolution failed: %s", exc)
-
-        conn = _kdb.connect()
-        try:
-            return _ex.motion_to_tasks(
-                conn,
-                motion_id=motion_id,
-                action_items=action_items,
-                title=title,
-                tenant=tenant,
-                assignee_map=assignee_map,
-            )
-        except Exception as exc:
-            logger.error("Failed to create execution tasks: %s", exc)
-            return []
-        finally:
-            conn.close()
+    def _assignees(self, specs: list[dict]) -> dict[str, str]:
+        if not self.project_name or not specs:
+            return {}
+        from ..team_manager import get_team, get_team_for_project, get_assignee_for_role
+        from ...project_planner import get_project
+        team = get_team_for_project(self.project_name)
+        if not team:
+            name = (get_project(self.project_name) or {}).get("team")
+            team = get_team(name) if name else None
+            if name and not team:
+                raise ValueError("Project team is missing")
+        if not team:
+            return {}
+        members = {w["name"] for w in team["workers"]}
+        mapping = {}
+        for owner in dict.fromkeys(s["owner"] for s in specs if s["owner"]):
+            picked = owner if owner in members else get_assignee_for_role(team["name"], owner)
+            if picked not in members:
+                raise ValueError("An action owner is not a member or role of the project team")
+            mapping[owner] = picked
+        return mapping
 
     def _abort(self, reason: str) -> DiscussionResult:
         """Abort the discussion with an error."""
-        db.update_motion_status(self.motion_id, status="closed", decision="error")
-        db.update_motion_state(self.motion_id, "closed")
-        db.save_discussion_state(self.motion_id, current_state="closed")
-        logger.error("Discussion aborted: %s", reason)
-        return DiscussionResult(motion_id=self.motion_id, decision="error")
+        receipt = db.update_motion_status(self.motion_id, status="closed", decision="error", rationale=reason)
+        logger.error("Discussion %s stopped: %s", self.motion_id, reason)
+        return DiscussionResult(motion_id=self.motion_id, decision=receipt["decision"], summary=receipt["rationale"],
+                                action_items=receipt["action_specs"], created_tasks=receipt["created_tasks"])

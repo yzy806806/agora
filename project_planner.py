@@ -20,17 +20,16 @@ import json
 import logging
 import os
 import shlex
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
+from .agora import heartbeat_jobs
 from .agora.utils import (
     get_registry_dir,
     get_global_root,
     safe_name,
-    find_hermes_binary,
     now_iso,
     capture_hermes_import_env,
 )
@@ -394,52 +393,26 @@ def update_project_agents_md(project_name: str) -> dict:
 #  Heartbeat cron management                                                  #
 # --------------------------------------------------------------------------- #
 
-def _create_heartbeat_cron(project_name: str, minutes: int) -> str | None:
-    """Create a Hermes cron job that triggers heartbeat for a project.
-
-    Returns the cron job ID, or None on failure.
-    """
-    hermes = find_hermes_binary()
-    schedule = f"every {minutes}m"
-    job_name = f"heartbeat-{safe_name(project_name)}"
-
-    _ensure_heartbeat_script()
-
-    cmd = [
-        hermes, "cron", "create", schedule,
-        "--name", job_name,
-        "--no-agent",
-        "--script", "leader_heartbeat.sh",
-        "--deliver", "local",
-    ]
-    try:
-        # Force GLOBAL hermes home so the cron job is registered in the
-        # global ~/.hermes/cron/jobs.json — not the profile-scoped one.
-        # When this function is called from a leader heartbeat subprocess
-        # (hermes -p leader), HERMES_HOME is set to ~/.hermes/profiles/leader/,
-        # which would cause the cron job to be invisible from the dashboard
-        # and the gateway's main cron scheduler.
-        cron_env = {**os.environ}
-        cron_env["HERMES_HOME"] = str(get_global_root())
-        result = subprocess.run(
-            cmd,
-            capture_output=True, text=True, timeout=15,
-            env=cron_env,
-        )
-        if result.returncode == 0:
-            for line in result.stdout.split("\n"):
-                if "Created job:" in line:
-                    job_id = line.split("Created job:")[1].strip().split()[0]
-                    logger.info("Cron job %s created for project %s", job_id, project_name)
-                    return job_id
-        logger.warning("Failed to create cron job: %s", result.stderr or result.stdout)
-    except Exception as exc:
-        logger.warning("Failed to create cron job: %s", exc)
+def _reconcile_heartbeat(project: dict) -> dict | None:
+    if project.get("heartbeat_member"):
+        try:
+            project["heartbeat_cron_id"] = heartbeat_jobs.ensure(
+                project["name"], project.get("heartbeat_minutes", 15),
+                project.get("heartbeat_cron_id"), _ensure_heartbeat_script,
+            )
+        except heartbeat_jobs.HeartbeatError as exc:
+            return {"error": str(exc)}
     return None
 
 
-def _ensure_heartbeat_script() -> None:
-    """Write leader_heartbeat.sh into ``<hermes_home>/scripts/``.
+def _stop_heartbeat(project: dict) -> None:
+    if project.get("heartbeat_member") or project.get("heartbeat_cron_id"):
+        heartbeat_jobs.remove(project["name"])
+    project["heartbeat_cron_id"] = None
+
+
+def _ensure_heartbeat_script(project: str | None = None) -> None:
+    """Write the project-specific runner (or the legacy all-projects script).
 
     Rewritten whenever the content differs, so upgrades reach installs that
     already have an older script. Every path is resolved at runtime from
@@ -451,11 +424,11 @@ def _ensure_heartbeat_script() -> None:
         scripts_dir = (Path(kanban_db).parent if kanban_db else get_global_root()) / "scripts"
         scripts_dir.mkdir(parents=True, exist_ok=True)
 
-        script_path = scripts_dir / "leader_heartbeat.sh"
+        script_path = scripts_dir / (heartbeat_jobs.script_name(project) if project else heartbeat_jobs.LEGACY_SCRIPT)
 
         script_content = """#!/bin/bash
 # Leader heartbeat — called by Hermes cron scheduler.
-# Wakes ALL active project leaders. Each leader follows its SOUL.md protocol.
+# The project argument restricts this cron tick to its own leader.
 # To change a specific project's interval: hermes cron edit <job_id> --schedule "30m"
 # To pause: hermes cron pause heartbeat-<project_name>
 # To resume: hermes cron resume heartbeat-<project_name>
@@ -517,7 +490,7 @@ fi
 
 export AGORA_PLUGIN_PATH="$PLUGIN"
 {
-  "$PYTHON" - <<'PY'
+  "$PYTHON" - __AGORA_PROJECT_ARG__ <<'PY'
 import json, os, sys, types
 from pathlib import Path
 
@@ -541,7 +514,7 @@ if _pkg_name not in sys.modules:
     sys.modules[_pkg_name] = _pkg
 
 from hermes_plugins.agora.agora.leader_loop import heartbeat
-print(json.dumps(heartbeat(), indent=2))
+print(json.dumps(heartbeat(project=sys.argv[1] or None), indent=2))
 PY
 } 2>&1 | tail -10
 """
@@ -558,6 +531,7 @@ PY
         script_content = script_content.replace(
             "__AGORA_DEPS_DIRS__", shlex.quote(":".join(_deps_dirs))
         )
+        script_content = script_content.replace("__AGORA_PROJECT_ARG__", shlex.quote(project or ""))
         if script_path.exists():
             try:
                 if script_path.read_text() == script_content:
@@ -568,23 +542,7 @@ PY
         script_path.chmod(0o755)
         logger.info("Heartbeat script written to %s", script_path)
     except Exception as exc:
-        logger.warning("Failed to create heartbeat script: %s", exc)
-
-
-def _remove_heartbeat_cron(cron_id: str) -> None:
-    """Remove a Hermes cron job by ID."""
-    hermes = find_hermes_binary()
-    try:
-        cron_env = {**os.environ}
-        cron_env["HERMES_HOME"] = str(get_global_root())
-        subprocess.run(
-            [hermes, "cron", "remove", cron_id],
-            capture_output=True, text=True, timeout=10,
-            env=cron_env,
-        )
-        logger.info("Cron job %s removed", cron_id)
-    except Exception as exc:
-        logger.warning("Failed to remove cron job %s: %s", cron_id, exc)
+        raise heartbeat_jobs.HeartbeatError("Failed to prepare the heartbeat script") from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -707,31 +665,8 @@ def start_project(
             # the project already had (so a restart doesn't silently grant it).
             if allow_unattended:
                 existing["allow_unattended"] = True
-            # Recreate heartbeat cron if member is set and cron is missing or stale
-            if existing.get("heartbeat_member"):
-                old_cron_id = existing.get("heartbeat_cron_id")
-                if old_cron_id:
-                    # Verify the cron job still exists
-                    import subprocess as _sp
-                    _hermes = find_hermes_binary()
-                    try:
-                        _cron_env = {**os.environ}
-                        _cron_env["HERMES_HOME"] = str(get_global_root())
-                        _r = _sp.run(
-                            [_hermes, "cron", "list", "--json"],
-                            capture_output=True, text=True, timeout=15,
-                            env=_cron_env,
-                        )
-                        _jobs = json.loads(_r.stdout) if _r.stdout.strip() else []
-                        _active_ids = {j.get("id", "") for j in _jobs}
-                        if old_cron_id not in _active_ids:
-                            old_cron_id = None
-                    except Exception:
-                        old_cron_id = None
-                if not old_cron_id:
-                    cron_id = _create_heartbeat_cron(project_name, existing["heartbeat_minutes"])
-                    if cron_id:
-                        existing["heartbeat_cron_id"] = cron_id
+            if error := _reconcile_heartbeat(existing):
+                return error
             # stop_project()/on_project_complete() delete every task this project
             # owns, chat root included, so chat_root_id is a dead id after any
             # stop/complete cycle. Re-ensure before the single write below.
@@ -783,11 +718,8 @@ def start_project(
         "allow_unattended": bool(allow_unattended),
     }
 
-    # Create cron job for heartbeat if member is specified
-    if heartbeat_member:
-        cron_id = _create_heartbeat_cron(project_name, heartbeat_minutes)
-        if cron_id:
-            data["heartbeat_cron_id"] = cron_id
+    if error := _reconcile_heartbeat(data):
+        return error
 
     pf.write_text(json.dumps(data, indent=2))
     logger.info(
@@ -835,10 +767,10 @@ def stop_project(project_name: str) -> dict:
         return {"error": f"Project '{project_name}' not found"}
     data = json.loads(pf.read_text())
 
-    cron_id = data.get("heartbeat_cron_id")
-    if cron_id:
-        _remove_heartbeat_cron(cron_id)
-    data["heartbeat_cron_id"] = None
+    try:
+        _stop_heartbeat(data)
+    except heartbeat_jobs.HeartbeatError as exc:
+        return {"error": str(exc)}
 
     data["status"] = "stopped"
     pf.write_text(json.dumps(data, indent=2))
@@ -928,31 +860,8 @@ def update_project(
         data["current_round"] = data.get("current_round", 0) + 1
         data["complete_count"] = 0
         data["completion_check_pos"] = 0
-        # Re-create heartbeat cron if it was removed or is stale
-        if data.get("heartbeat_member"):
-            old_cron_id = data.get("heartbeat_cron_id")
-            if old_cron_id:
-                # Check if the cron job still exists
-                import subprocess as _sp
-                _hermes = find_hermes_binary()
-                try:
-                    _r = _sp.run(
-                        [_hermes, "cron", "list", "--json"],
-                        capture_output=True, text=True, timeout=15,
-                    )
-                    import json as _json
-                    _jobs = _json.loads(_r.stdout) if _r.stdout.strip() else []
-                    _active_ids = set()
-                    for _j in _jobs:
-                        _active_ids.add(_j.get("id", ""))
-                    if old_cron_id not in _active_ids:
-                        old_cron_id = None  # stale, treat as missing
-                except Exception:
-                    old_cron_id = None  # can't verify, recreate to be safe
-            if not old_cron_id:
-                cron_id = _create_heartbeat_cron(project_name, data.get("heartbeat_minutes", 15))
-                if cron_id:
-                    data["heartbeat_cron_id"] = cron_id
+        if error := _reconcile_heartbeat(data):
+            return error
         changes.append("status=active")
         # Same as start_project's reactivation: a stop/complete deleted the
         # chat root, so the channel has to come back for this project to talk.
@@ -982,10 +891,10 @@ def delete_project(project_name: str) -> dict:
         return {"error": f"Project '{project_name}' not found"}
     data = json.loads(pf.read_text())
 
-    # Pause cron job
-    cron_id = data.get("heartbeat_cron_id")
-    if cron_id:
-        _remove_heartbeat_cron(cron_id)
+    try:
+        _stop_heartbeat(data)
+    except heartbeat_jobs.HeartbeatError as exc:
+        return {"error": str(exc)}
 
     # Remove project from all workers' projects lists
     team = data.get("team")
@@ -1098,21 +1007,15 @@ def update_heartbeat(project_name: str, minutes: int) -> dict:
     if proj is None:
         return {"error": f"Project '{project_name}' not found"}
 
-    cron_id = proj.get("heartbeat_cron_id")
-    if not cron_id:
-        return {"error": f"Project '{project_name}' has no heartbeat cron job"}
-
-    hermes = find_hermes_binary()
-    schedule = f"every {minutes}m"
+    if not proj.get("heartbeat_member"):
+        return {"error": "Project has no heartbeat member"}
+    if proj.get("status") != "active":
+        return {"error": "Project is not active"}
     try:
-        result = subprocess.run(
-            [hermes, "cron", "edit", cron_id, "--schedule", schedule],
-            capture_output=True, text=True, timeout=10,
-        )
-        if result.returncode != 0:
-            return {"error": f"Failed to edit cron job: {result.stderr.strip()}"}
-    except Exception as exc:
-        return {"error": f"Failed to edit cron job: {exc}"}
+        proj["heartbeat_cron_id"] = heartbeat_jobs.ensure(project_name, minutes,
+            proj.get("heartbeat_cron_id"), _ensure_heartbeat_script)
+    except heartbeat_jobs.HeartbeatError as exc:
+        return {"error": str(exc)}
 
     proj["heartbeat_minutes"] = minutes
     _project_file(project_name).write_text(json.dumps(proj, indent=2))
@@ -1120,40 +1023,23 @@ def update_heartbeat(project_name: str, minutes: int) -> dict:
     return {"status": "updated", "project": project_name, "heartbeat_minutes": minutes}
 
 
-def pause_heartbeat(project_name: str) -> dict:
-    """Pause a project's heartbeat cron job."""
+def _set_heartbeat_paused(project_name: str, paused: bool) -> dict:
     proj = get_project(project_name)
     if proj is None:
         return {"error": f"Project '{project_name}' not found"}
-
-    hermes = find_hermes_binary()
     try:
-        result = subprocess.run(
-            [hermes, "cron", "pause", f"heartbeat-{safe_name(project_name)}"],
-            capture_output=True, text=True, timeout=10,
-        )
-        return {"project": project_name, "paused": result.returncode == 0,
-                "output": result.stdout.strip()}
-    except Exception as exc:
+        heartbeat_jobs.control(project_name, proj.get("heartbeat_cron_id"), "pause" if paused else "resume")
+    except heartbeat_jobs.HeartbeatError as exc:
         return {"error": str(exc)}
+    return {"project": project_name, ("paused" if paused else "resumed"): True}
+
+
+def pause_heartbeat(project_name: str) -> dict:
+    return _set_heartbeat_paused(project_name, True)
 
 
 def resume_heartbeat(project_name: str) -> dict:
-    """Resume a project's heartbeat cron job."""
-    proj = get_project(project_name)
-    if proj is None:
-        return {"error": f"Project '{project_name}' not found"}
-
-    hermes = find_hermes_binary()
-    try:
-        result = subprocess.run(
-            [hermes, "cron", "resume", f"heartbeat-{safe_name(project_name)}"],
-            capture_output=True, text=True, timeout=10,
-        )
-        return {"project": project_name, "resumed": result.returncode == 0,
-                "output": result.stdout.strip()}
-    except Exception as exc:
-        return {"error": str(exc)}
+    return _set_heartbeat_paused(project_name, False)
 
 
 def trigger_heartbeat(project_name: str) -> dict:
@@ -1301,10 +1187,7 @@ def on_project_complete(project_name: str) -> None:
         # Pause cron job
         proj = get_project(project_name)
         if proj:
-            cron_id = proj.get("heartbeat_cron_id")
-            if cron_id:
-                _remove_heartbeat_cron(cron_id)
-                proj["heartbeat_cron_id"] = None
+            _stop_heartbeat(proj)
 
             proj["status"] = "completed"
             proj["completed_at"] = now_iso()
@@ -1357,26 +1240,17 @@ def on_project_complete(project_name: str) -> None:
 
 def get_cron_status(project_name: str) -> dict:
     """Get cron job status for a project's heartbeat."""
-    cron_name = f"heartbeat-{safe_name(project_name)}"
-    # Check both the default profile and named profiles
-    cron_paths = [
-        get_global_root() / "cron" / "jobs.json",
-    ]
-    for cron_jobs_path in cron_paths:
-        try:
-            if cron_jobs_path.exists():
-                cron_data = json.loads(cron_jobs_path.read_text())
-                for job in cron_data.get("jobs", []):
-                    if job.get("name") == cron_name:
-                        return {
-                            "enabled": job.get("enabled", False),
-                            "next_run": job.get("next_run_at"),
-                            "last_run": job.get("last_run_at"),
-                            "schedule": job.get("schedule_display"),
-                        }
-        except Exception:
-            pass
-    return {"enabled": False}
+    try:
+        jobs = heartbeat_jobs.matching_jobs(project_name)
+    except heartbeat_jobs.HeartbeatError as exc:
+        return {"enabled": None, "error": str(exc)}
+    if not jobs:
+        return {"enabled": False}
+    project = get_project(project_name) or {}
+    job = next((j for j in jobs if j["id"] == project.get("heartbeat_cron_id")), jobs[0])
+    return {"enabled": job.get("enabled", False), "next_run": job.get("next_run_at"),
+            "last_run": job.get("last_run_at"), "schedule": job.get("schedule_display"),
+            "matching_jobs": len(jobs)}
 
 
 # --------------------------------------------------------------------------- #

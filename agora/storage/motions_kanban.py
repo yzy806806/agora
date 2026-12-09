@@ -177,8 +177,9 @@ def update_motion_status(
     status: str,
     decision: str = "",
     rationale: str = "",
-    action_items: Optional[list[str]] = None,
-) -> None:
+    action_items: Optional[list] = None,
+    *, dispatch: bool = False, assignee_map: Optional[dict[str, str]] = None,
+) -> Optional[dict]:
     """Close a motion (only closing is supported on the Kanban backend)."""
     from .. import motion as _m
     if status != "closed":
@@ -187,7 +188,8 @@ def update_motion_status(
         return
     conn = _conn()
     try:
-        _m.close_motion(conn, motion_id=motion_id, decision=decision, rationale=rationale, action_items=action_items)
+        return _m.close_motion(conn, motion_id=motion_id, decision=decision, rationale=rationale,
+                               action_items=action_items, dispatch=dispatch, assignee_map=assignee_map)
     finally:
         conn.close()
 
