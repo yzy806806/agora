@@ -1,6 +1,6 @@
 # Agora 🏛️
 
-> Multi-role self-driving team plugin for [Hermes Agent](https://hermes-agent.nousresearch.com) — **v2.0.14**
+> Multi-role self-driving team plugin for [Hermes Agent](https://hermes-agent.nousresearch.com) — **v2.1.0**
 
 [中文](./README.CN.md) | **English**
 
@@ -12,8 +12,8 @@ Agora turns Hermes into a self-driving team: multiple AI roles — each a **real
 
 ## Prerequisites
 
-- **Hermes Agent installed and working** (v0.20.x or newer recommended)
-- **A model / provider configured** — each worker profile is provisioned through Hermes (`hermes profile create --clone`), which copies the global `config.yaml` and `.env` into it, so no per-worker setup is needed; you can still pin a different model per worker in the Dashboard
+- **Hermes Agent 0.20.1 or newer.** Version 0.20.0 cannot commit the decision and its execution cards in one transaction. The optional Desktop/Webapp page requires Hermes 1.0.
+- **A model / provider configured** — each worker profile is provisioned through Hermes (`hermes profile create --clone-from default`), which copies the global `config.yaml` and `.env` into it, so no per-worker setup is needed; you can still pin a different model per worker in the Dashboard
 - **The gateway running** — the kanban dispatcher lives in the gateway; it dispatches tasks and spawns workers. Check with `hermes gateway status`
 - **A project working directory** — the path to your repo (created automatically if missing)
 
@@ -24,16 +24,16 @@ hermes plugins install yzy806806/agora
 hermes plugins enable agora
 hermes agora setup         # deploy the bundled worker skills
 hermes gateway restart
-hermes dashboard restart   # if the dashboard is running
 ```
 
-> **Note: restart BOTH the gateway and the dashboard.**
-> The gateway loads the plugin's tools and hooks; the dashboard only discovers plugin sidebar tabs at startup. If you restart only the gateway, the Agora tab will not appear in the dashboard.
+**Hermes 1.0 Desktop and Webapp:** Enable the optional Agora desktop component in Plugins. The Agora page is read-only: it lists discussions, decisions, failure reasons and their execution card IDs. Manage teams using the agent tools or the existing standalone Dashboard. The old Dashboard's tab and backend are retained. If a standalone Dashboard is already running, restart that service after enabling the backend. No Desktop install is needed for the CLI or tools.
 
 > **Note: `hermes agora setup` deploys the bundled worker skills** into
 > `~/.hermes/skills/collaboration/`. Installing the plugin never writes to disk
 > on its own; starting a project also deploys them, so the command is only
 > needed if you want the skills in place beforehand.
+
+**Decision handoff:** `agora_get_result` keeps the original `action_items` (strings) and adds `action_specs` and `created_tasks`. Each action can carry literal `acceptance_criteria`, an owner and earlier prerequisites. Every execution card links back to the motion, even when it depends on another card. Closing the same motion again returns the original receipt; it does not dispatch it twice. This applies to new decisions; existing boards and profile settings are not rewritten on upgrade.
 
 ### Approvals and unattended operation
 
@@ -62,6 +62,8 @@ unattended. The flag lives in the project registry (`allow_unattended`) and can
 be turned on later by restarting the project with `allow_unattended=True`.
 
 ---
+
+On Hermes 1.0, host approval policies still apply. An Agora opt-in is not authorization to merge, publish a release or push to a protected branch from an unattended turn.
 
 ## Quick Start
 
@@ -158,11 +160,11 @@ Or just open the Dashboard: `hermes dashboard` → **Agora** tab (Projects / Tea
 agora_stop_project(name="myapp")
 ```
 
-Stopping a project pauses the heartbeat cron, sets status to `stopped`, and **deletes all of that project's kanban tasks** — a clean slate, so a restart won't see the previous round's leftovers.
+Stopping a project removes its heartbeat job, sets status to `stopped`, and **deletes all of that project's kanban tasks** — a clean slate, so a restart won't see the previous round's leftovers.
 
 Natural completion (the leader emitting `PROJECT_COMPLETE` twice in a row) performs the same cleanup.
 
-> The heartbeat cron is **paused**, not deleted, on completion; its script stays at `~/.hermes/scripts/leader_heartbeat.sh` and is reused when you reactivate the project.
+> Reactivating a project keeps one matching heartbeat; stopping or completing removes it. Starting an existing project also reconciles duplicate legacy Agora jobs for that project. Unrelated jobs are not removed. Stopping removes the per-project runner; reactivation recreates it.
 
 ## Troubleshooting
 
@@ -172,7 +174,7 @@ Natural completion (the leader emitting `PROJECT_COMPLETE` twice in a row) perfo
 | Workers never pick up tasks | The gateway isn't running → `hermes gateway status`. The dispatcher lives in the gateway; without it nothing spawns workers |
 | Discussions never start | `agora_list_motions(status="active")` — is it stuck at 0 steps? The leader heartbeat auto-rescues stuck motions |
 | No Agora tab in the dashboard | You restarted only the gateway → `hermes dashboard restart` |
-| Worker says "No inference provider configured" | The global model config is missing, or the profile was provisioned without it. Check `~/.hermes/.env` and `~/.hermes/profiles/<name>/.env` (the plugin provisions the profile via `hermes profile create --clone`, which is what copies it; re-create the worker to refresh) |
+| Worker says "No inference provider configured" | The global model config is missing, or the profile was provisioned without it. Check `~/.hermes/.env` and `~/.hermes/profiles/<name>/.env` (the plugin provisions the profile via `hermes profile create --clone-from default`, which is what copies it; re-create the worker to refresh) |
 | Workers keep crashing with 429/503 in the log | API rate limiting. Add `api_max_retries` (e.g. 50) to the worker profile, or globally `hermes config set agent.api_max_retries 50` |
 | "Unknown toolsets: agora" / `invalid_params (toolsets: unknown or invalid toolset name: 'agora')` | Toolset names come from a registry built at gateway start, so a worker profile created *after* the gateway started is not in it yet. On older Hermes this was a cosmetic ordering warning; on current Hermes the gateway **refuses** the session, so it is not cosmetic — `hermes gateway restart` fixes it |
 | Motion closes as `error` with 0 steps; discussion log says `toolsets: not available on this surface: kanban_...` | Speakers used to be spawned with the `hermes-cli` bundle, which includes kanban toolsets that recent Hermes refuses for `-q` sessions. Speakers now get an explicit list (`DEFAULT_SPEAKER_TOOLSETS` in `agent_spawn.py`); override it with `AGORA_SPEAKER_TOOLSETS=file,web,...` |

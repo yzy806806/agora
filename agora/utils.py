@@ -177,16 +177,20 @@ def parse_json_response(text: str) -> dict | None:
         lines = [l for l in lines[1:] if not l.strip().startswith("```")]
         text = "\n".join(lines)
 
-    # Try to find JSON object in the text
-    match = re.search(r'\{.*\}', text, re.DOTALL)
-    if match:
-        text = match.group(0)
-
+    # A complete JSON value has a definite type. Do not silently unwrap a
+    # ballot in an array (or a string); only salvage prose around an object
+    # when the whole response is not itself valid JSON.
     try:
         data = json.loads(text)
-        return data if isinstance(data, dict) else None
-    except (json.JSONDecodeError, ValueError):
-        return None
+    except ValueError:
+        match = re.search(r'\{.*\}', text, re.DOTALL)
+        if not match:
+            return None
+        try:
+            data = json.loads(match.group(0))
+        except ValueError:
+            return None
+    return data if isinstance(data, dict) else None
 
 
 #: Kanban statuses that represent unfinished *work* — anything here means the

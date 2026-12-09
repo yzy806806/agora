@@ -63,7 +63,7 @@ def create_worker(
 
     This creates a full Hermes profile with:
     - config.yaml and .env provisioned by core (`hermes profile create
-      --clone` does the copy and tightens the .env to owner-only)
+      --clone-from default`, or a named source, copies the files with owner-only credentials)
     - SOUL.md rendered from the role template
     - Empty MEMORY.md and USER.md
     - Independent skills/ directory
@@ -72,11 +72,8 @@ def create_worker(
     Args:
         name:        Profile name (lowercase, alphanumeric, e.g. "alice")
         role:        Template role key (architect/developer/reviewer/tester/devops/researcher/writer/leader)
-        clone_from:  Source profile for core to clone from. Default (None)
-                     clones from the active profile: HERMES_HOME is pointed at
-                     the global root, so that resolves to the profile holding the
-                     user's real configuration and keys. Set it to inherit from a
-                     specific existing profile instead.
+        clone_from:  Source profile for core to clone. None selects the default
+                     profile, even when Agora is called from another profile.
         model:       Override model for this worker (default: from template or inherit)
         extra_config: Additional config overrides (rarely needed)
 
@@ -222,7 +219,7 @@ def create_worker(
     except Exception as exc:
         logger.warning("Failed to create skills dir for %s: %s", name, exc)
 
-    # Step 7: Register in the worker registry
+    # Step 6: Register in the worker registry
     is_leader = template.get("is_leader", False) if template else False
     worker_data = {
         "name": name,

@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 # Marker the agent must use to delimit its discussion reply.
 REPLY_MARKER = "DISCUSSION_REPLY:"
+_REPLY_LINE = re.compile(r"^[ \t]*" + re.escape(REPLY_MARKER), re.MULTILINE)
 
 # Stderr pattern for session_id (Hermes writes "session_id: <id>" on exit).
 SESSION_ID_PATTERN = re.compile(r"^session_id:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
@@ -218,12 +219,12 @@ def _run_agent_subprocess(
         new_session_id = sid_match.group(1)
 
     text = stdout.strip()
-    marked = REPLY_MARKER in text
+    marked = _REPLY_LINE.search(text) is not None
     # Chairs and voters return plain JSON; an explicit marker is not mandatory.
     reply = _extract_reply(text) if marked else SESSION_ID_PATTERN.sub("", text).strip()
     stderr_lines = [s.strip() for s in stderr.splitlines() if not SESSION_ID_PATTERN.fullmatch(s.strip())]
     if (result.returncode or not reply or (not marked and _CLI_ERROR.match(reply))
-            or (not marked and any(s.lower().startswith("invalid_params") for s in stderr_lines))):
+            or any(s.lower().startswith("invalid_params") for s in stderr_lines)):
         return _failed_turn("\n".join(stderr_lines) + "\n" + text, result.returncode, new_session_id)
     return {"reply": reply, "session_id": new_session_id, "error": None}
 
@@ -283,10 +284,10 @@ def _set_project_board_env(env: dict[str, str], workdir: str | None) -> None:
 
 def _extract_reply(text: str) -> str:
     """Extract the content after DISCUSSION_REPLY: marker."""
-    idx = text.find(REPLY_MARKER)
-    if idx == -1:
+    marker = _REPLY_LINE.search(text)
+    if marker is None:
         return ""
-    reply = text[idx + len(REPLY_MARKER):].strip()
+    reply = text[marker.end():].strip()
     # Strip trailing session_id line if present
     reply = re.sub(r"\nsession_id:\s*\S+$", "", reply).strip()
     return reply

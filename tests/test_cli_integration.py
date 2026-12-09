@@ -31,7 +31,9 @@ def test_real_profile_cron_and_asgi(tmp_path):
                HERMES_KANBAN_DB=str(home/'kanban.db'), TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch),
                HERMES_BIN=str(binary), PYTHONPATH=os.pathsep.join(paths), PYTHONDONTWRITEBYTECODE='1',
                PYTHONNOUSERSITE='1', NO_COLOR='1', CI='1', LANG='C.UTF-8')
-    result = subprocess.run([sys.executable, '-P', str(Path(__file__).resolve()), '--probe', str(home)], env=env,
+    # Dependency paths are explicit. Do not run operator .pth/editable hooks:
+    # they can mix newer Hermes modules into an older version under test.
+    result = subprocess.run([sys.executable, '-S', '-P', str(Path(__file__).resolve()), '--probe', str(home)], env=env,
                             cwd=tmp_path, capture_output=True, text=True, timeout=160)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'PROFILE_OK CRON_1_1_0 ASGI_OK' in result.stdout
@@ -81,7 +83,7 @@ def _probe(home):
     def start():
         return pp.start_project(project, str(home.parent/'fixture-workdir'), heartbeat_member=name, heartbeat_minutes=120)
     first = start()
-    assert first.get('status') == 'started', first
+    assert first.get('status') == 'started' and first['project'].get('chat_root_id'), first
     from cron.jobs import list_jobs
     def ids():
         # Independent observer: do not count jobs through the plugin matcher under test.
@@ -106,6 +108,25 @@ def _probe(home):
             assert r.status_code == 200 and r.json()['model'] == 'fixture-selected'
     asyncio.run(routes())
     assert pp.stop_project(project)['status'] == 'stopped' and ids() == []
+    assert not script.exists()
+    # Simulate an upgrade from two legacy jobs. A third job deliberately has
+    # the same display name but a different purpose: it must survive both calls.
+    from cron.jobs import create_job
+    pp._ensure_heartbeat_script()  # legacy filename, inside the fixture only
+    job_name = 'heartbeat-' + project
+    def legacy_job():
+        return create_job(prompt='', schedule='every 90m', name=job_name, script=jobs.LEGACY_SCRIPT,
+                          no_agent=True, deliver='local')['id']
+    legacy_ids = {legacy_job(), legacy_job()}
+    unrelated = create_job(prompt='User-owned test job', schedule='every 180m', name=job_name, deliver='local')['id']
+    assert set(ids()) == legacy_ids | {unrelated}
+    restored = start()
+    assert 'error' not in restored, restored
+    adopted = restored['project']['heartbeat_cron_id']
+    assert adopted in legacy_ids and set(ids()) == {adopted, unrelated}
+    stored = next(j for j in list_jobs(include_disabled=True) if j['id'] == adopted)
+    assert Path(stored['script']).name == script.name and stored['schedule']['minutes'] == 120
+    assert pp.stop_project(project)['status'] == 'stopped' and ids() == [unrelated]
     assert get_profile_dir(name).is_dir()  # stopping a project does not delete its worker
     print('PROFILE_OK CRON_1_1_0 ASGI_OK')
 

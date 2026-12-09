@@ -13,8 +13,8 @@ workers, forming a team, and starting a self-driving project.
 
 ## Prerequisites
 
-- Hermes Agent installed and running (v0.20.x or newer recommended)
-- Agora plugin enabled (`hermes plugins enable agora` + restart **both** gateway and dashboard)
+- Hermes Agent 0.20.1 or newer (1.0 for the optional Desktop/Webapp page)
+- Agora backend enabled. The optional Hermes 1.0 Desktop/Webapp page is read-only; enable its desktop component in Plugins. Restart the standalone Dashboard only if using that legacy surface.
 - Bundled skills deployed — `hermes agora setup` (also happens automatically on
   `agora_start_project`; installing the plugin itself writes nothing)
 - A model/provider configured — each worker profile copies the global `config.yaml` and `.env` at creation
@@ -25,11 +25,10 @@ workers, forming a team, and starting a self-driving project.
 ### Step 1: Create Workers
 
 Create workers from role templates. Each worker is a Hermes profile with its
-own SOUL.md (identity) and skills directory. (Workers have no `memory` tool —
-self-growth happens through **Skills** and **SOUL.md** only.)
+own SOUL.md (identity), skills and profile-local memory.
 
 **Worker toolsets (v1.8.6+):** `terminal, file, web, skills, todo, session_search`.
-No `browser`, `tts`, `vision`, `code_execution`, `memory`, or `cronjob`.
+These are the role defaults. Discussion subprocesses use a separate explicit toolset, including `vision`, `code_execution`, `memory` and `delegation`; they do not request `kanban` or `cronjob`.
 Leader toolset: `file, web, skills, todo, session_search` (no `terminal`) + `agora` (overridden at spawn).
 
 ```
@@ -225,15 +224,14 @@ agora_raise_motion(
   (it should be automatic). Check `agora_list_motions(status="active")`.
 - **Heartbeat not firing?** Check cron: `hermes cron list`. Look for
   `heartbeat-<project_name>`.
-- **No Agora tab in the dashboard?** You restarted only the gateway —
-  the dashboard discovers plugin tabs at startup: `hermes dashboard restart`.
+- **No Agora page?** Enable the optional desktop component in Hermes 1.0. If using the standalone Dashboard instead, restart that service to rediscover plugin tabs.
 - **Worker says "No inference provider configured"?** The global model config
   is missing, or its `.env` never reached the profile. Check `~/.hermes/.env`
   and `~/.hermes/profiles/<name>/.env`.
 - **Worker crashing repeatedly with 429/503?** API rate limiting. Set
   `api_max_retries` (e.g. 50) on the worker profile, or globally
   `hermes config set agent.api_max_retries 50`.
-- **Resetting a worker?** Workers have no `memory` tool (removed in v1.8.7+).
+- **Resetting a worker?** Discussion sessions and skills live in its profile; removing that profile deletes its history.
   To reset one, use `agora_remove_worker` + `agora_create_worker`, or edit its
   SOUL.md at `~/.hermes/profiles/<name>/SOUL.md`.
 

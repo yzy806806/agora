@@ -32,7 +32,6 @@ from .chair import (
     CHAIR_VOTE_CALL_PROMPT,
     build_speaker_prompt,
     build_vote_prompt,
-    _escape_format,
 )
 
 logger = logging.getLogger(__name__)
@@ -317,8 +316,8 @@ class DiscussionDriver:
     ) -> dict | None:
         """Chair opens the discussion. Retries once on non-JSON response."""
         prompt = CHAIR_OPENING_PROMPT.format(
-            title=_escape_format(title),
-            description=_escape_format(description),
+            title=title,
+            description=description,
             participants=", ".join(self.participants),
             task_context=task_context or "(none)",
         )
@@ -364,7 +363,7 @@ class DiscussionDriver:
         """Chair evaluates the discussion after each speaker."""
         history = self._build_history()
         prompt = CHAIR_EVALUATE_PROMPT.format(
-            title=_escape_format(title),
+            title=title,
             participants=", ".join(self.participants),
             discussion_history=history,
         )
@@ -492,7 +491,7 @@ class DiscussionDriver:
         # Chair announces the vote
         history = self._build_history()
         vote_call = CHAIR_VOTE_CALL_PROMPT.format(
-            title=_escape_format(title),
+            title=title,
             discussion_history=history[:3000],
         )
         call_result = spawn_chair_speak(
@@ -589,7 +588,7 @@ class DiscussionDriver:
             vote_summary = "## Votes\n" + "\n".join(vote_lines)
 
         prompt = CHAIR_SUMMARY_PROMPT.format(
-            title=_escape_format(title),
+            title=title,
             discussion_history=history[-18000:],
             vote_summary=vote_summary,
             participants=", ".join(self.participants),

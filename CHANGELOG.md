@@ -2,6 +2,15 @@
 
 All notable changes to the Agora plugin are documented here.
 
+## [2.1.0] — 2026-12-10
+
+- Minimum Hermes version: 0.20.1. Version 0.20.0 lacks nested Kanban write transactions; the optional Desktop/Webapp page needs 1.0.
+- Hermes 1.0: use the host YAML API without installing PyYAML. Verify cloned worker configuration before registration; keep the operator's profile if provisioning or core deletion fails. Existing workers are not rewritten.
+- Reconcile per-project heartbeats against the scheduler's recorded jobs. Starting twice keeps one job, stop removes matching jobs, and an unreadable store is an error, not a reason to create another. Older Agora heartbeats are reconciled when a project is next started.
+- Reject failed CLI turns, empty replies and invalid ballots. A failed participant is not a speech or an abstention; a classified reason is stored on the motion without the raw subprocess output.
+- Preserve the final discussion terms and literal acceptance criteria on the execution cards. The decision and all cards commit together, with direct motion links as well as prerequisite links. Concurrent/retried finalizers return the same card IDs. Existing string action lists remain available. Thanks to @stephendou for the handoff-fidelity proposal in #14; no external intake framework is required.
+- Optional read-only Desktop/Webapp page for Hermes 1.0. The standalone Dashboard and agent tools remain available. No new permissions, background model calls on page load, or production migrations.
+
 ## [2.0.14] — 2026-11-17
 
 ### `agora_create_worker` was unusable from v2.0.12 — it never created a profile

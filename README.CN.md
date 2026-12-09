@@ -1,6 +1,6 @@
 # Agora 🏛️
 
-> 让 Hermes Agent 变成一支自驱团队的多角色插件 — **v2.0.14**
+> 让 Hermes Agent 变成一支自驱团队的多角色插件 — **v2.1.0**
 
 **中文** | [English](./README.md)
 
@@ -12,8 +12,8 @@ Agora 把 Hermes 变成一支自驱团队：多个 AI 角色 —— 每个都是
 
 ## 前置要求
 
-- **Hermes Agent 已安装并可用**（建议 v0.20.x 或更新）
-- **已配置模型 / Provider** —— 每个 worker profile 由 Hermes 自己创建（`hermes profile create --clone`），由它把全局 `config.yaml` 与 `.env` 复制进去，无需逐个配置；也可在 Dashboard 里给单个 worker 指定不同模型
+- **Hermes Agent 最低 0.20.1。** 0.20.0 无法在同一事务中保存决议和执行卡；可选的 Desktop/Webapp 页面需要 Hermes 1.0。
+- **已配置模型 / Provider** —— 每个 worker profile 由 Hermes 自己创建（`hermes profile create --clone-from default`），由它把全局 `config.yaml` 与 `.env` 复制进去，无需逐个配置；也可在 Dashboard 里给单个 worker 指定不同模型
 - **Gateway 正在运行** —— kanban dispatcher 属于 gateway，任务由它自动派发并 spawn worker。用 `hermes gateway status` 查看
 - **一个项目工作目录** —— 你的代码仓库路径（不存在会被自动创建）
 
@@ -24,15 +24,15 @@ hermes plugins install yzy806806/agora
 hermes plugins enable agora
 hermes agora setup         # 部署随插件附带的 worker skills
 hermes gateway restart
-hermes dashboard restart   # 如果 dashboard 在运行
 ```
 
-> **注意：gateway 和 dashboard 都要重启。**
-> gateway 负责加载插件的工具与 hooks；dashboard 在启动时才发现插件的侧边栏标签页。只重启 gateway 的话，dashboard 里不会出现 Agora 标签。
+**Hermes 1.0 Desktop 和 Webapp：** 在插件设置中启用可选的 Agora 桌面组件。Agora 页面只读，可查看讨论、决议、失败原因和对应的执行卡 ID。团队管理继续使用 agent 工具或原独立 Dashboard；旧标签页和后端仍保留。如果正在使用独立 Dashboard，启用后端后重启该服务。CLI 和工具不依赖桌面组件。
 
 > **注意：`hermes agora setup` 用于部署随插件附带的 worker skills**，目标目录是
 > `~/.hermes/skills/collaboration/`。安装插件本身不会写任何文件；启动项目时也会自动部署，
 > 所以这条命令只在你想提前把 skills 放好时才需要。
+
+**决议交接：** `agora_get_result` 保留原有的字符串列表 `action_items`，另提供 `action_specs` 和 `created_tasks`。每项可记录原文验收条件 `acceptance_criteria`、负责人和前置任务；有前置任务的执行卡也直接关联原议题。重复关闭同一议题不会再次派单。此行为适用于新决议，升级不会批量改写已有看板或 worker 配置。
 
 ### 审批机制与无人值守运行
 
@@ -59,6 +59,8 @@ agora_start_project(..., allow_unattended=True)
 重启项目即可打开。
 
 ---
+
+Hermes 1.0 的宿主审批策略仍然生效；允许 Agora 无人值守运行不等于授权后台回合合并、发布或推送到受保护分支。
 
 ## 快速上手
 
@@ -155,11 +157,11 @@ agora_read_chat(project="myapp", limit=20)
 agora_stop_project(name="myapp")
 ```
 
-停止项目会：暂停心跳 cron、把状态置为 `stopped`、**删除该项目所有 kanban 任务**（干净收尾，重启不会看到上一轮的残留）。
+停止项目会：移除该项目的心跳任务、把状态置为 `stopped`、**删除该项目所有 kanban 任务**（干净收尾，重启不会看到上一轮的残留）。
 
 项目自然完成（leader 连续两次输出 `PROJECT_COMPLETE`）时执行同样的清理。
 
-> 心跳 cron 在完成后是**暂停**而非删除；脚本文件保留在 `~/.hermes/scripts/leader_heartbeat.sh`，重新激活项目时会复用。
+> 重新激活只保留一条本项目心跳；停止或完成会移除它。再次启动已有项目时，也会合并该项目的旧重复心跳，不清理其他 cron。停止时会删除该项目专用的心跳脚本，重新激活时再生成。
 
 ## 故障排查
 
@@ -170,7 +172,7 @@ agora_stop_project(name="myapp")
 | 讨论不启动 | `agora_list_motions(status="active")` 看是否卡在 0 步；leader 心跳会自动救援卡住的 motion |
 | motion 立刻以 `error` 0 步结束；讨论日志说 `toolsets: not available on this surface: kanban_...` | 发言者（speaker/chair）以前用 `hermes-cli` bundle 启动，其中包含 `kanban_*`，新版 Hermes 对 `-q` 会话直接拒绝。现在改为显式列表（`agent_spawn.py` 里的 `DEFAULT_SPEAKER_TOOLSETS`），可用 `AGORA_SPEAKER_TOOLSETS=file,web,...` 覆盖 |
 | Dashboard 里没有 Agora 标签 | 只重启了 gateway，没重启 dashboard → `hermes dashboard restart` |
-| Worker 报 "No inference provider configured" | 全局模型配置缺失，或该 profile 没带上它。检查 `~/.hermes/.env` 与 `~/.hermes/profiles/<名字>/.env`（插件是通过 `hermes profile create --clone` 创建 profile 的，复制由 Hermes 完成；重新创建该 worker 即可刷新） |
+| Worker 报 "No inference provider configured" | 全局模型配置缺失，或该 profile 没带上它。检查 `~/.hermes/.env` 与 `~/.hermes/profiles/<名字>/.env`（插件是通过 `hermes profile create --clone-from default` 创建 profile 的，复制由 Hermes 完成；重新创建该 worker 即可刷新） |
 | Worker 频繁崩溃、日志有 429/503 | API 限流。给 worker profile 加 `api_max_retries`（如 50），或全局 `hermes config set agent.api_max_retries 50` |
 | 心跳日志有 "Unknown toolsets: agora" / `invalid_params (toolsets: unknown or invalid toolset name: 'agora')` | toolset 名来自 gateway 启动时构建的注册表，因此**在 gateway 启动之后**创建的 worker profile 还不在表里。旧版 Hermes 上这只是装饰性时序警告；当前版本 gateway 会**硬拒绝**该会话，不再是装饰性警告 —— `hermes gateway restart` 可解决 |
 

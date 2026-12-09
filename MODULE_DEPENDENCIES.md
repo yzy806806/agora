@@ -1,8 +1,6 @@
 # Agora Module Dependencies
 
-> Last updated: **v2.0.5** — generated from the source with an AST extractor, not
-> maintained by hand. See [Keeping this current](#keeping-this-current) before
-> editing the tables.
+> Runtime contracts updated for **v2.1.0**. The internal module graph below is a historical v2.0.x overview, not an exhaustive index.
 
 ## Overview
 
@@ -19,7 +17,7 @@ What it depends on:
 | Profile management (`hermes_cli.profiles`) | worker profiles in the dashboard | `dashboard/plugin_api.py` |
 | `hermes_constants.get_hermes_home` | resolving the Hermes home | `agora/utils.py`, `agora/storage/motions.py` |
 | The `hermes` CLI binary (subprocess) | spawning agents, cron management | `agora/discussion/agent_spawn.py`, `agora/leader_loop.py`, `agora/worker_manager.py`, `project_planner.py` |
-| FastAPI + Pydantic + PyYAML | dashboard routes; reading/writing `config.yaml` | `dashboard/plugin_api.py`, `agora/utils.py`, `agora/worker_manager.py` |
+| FastAPI + Pydantic + Hermes YAML | dashboard routes; reading/writing `config.yaml` | `dashboard/plugin_api.py`, `agora/utils.py`, `agora/worker_manager.py` |
 
 **No external pip package is required beyond what Hermes already ships.** There is
 no `pyproject.toml`, no `requires` entry in `plugin.yaml`, and no
@@ -123,19 +121,19 @@ Resolved by `find_hermes_binary()` in `agora/utils.py`: `HERMES_BIN` override �
 |---------|---------|---------|
 | `hermes -p <profile> [--yolo --accept-hooks] --toolsets terminal,file,web,skills,todo,session_search,code_execution chat -Q -q <prompt>` (`AGORA_SPEAKER_TOOLSETS` overrides the list) | `agora/discussion/agent_spawn.py` | spawn a discussion speaker. The bypass flags appear **only** when the project set `allow_unattended` |
 | `hermes -p <profile> [--yolo --accept-hooks] --toolsets file,web,skills,todo,session_search,agora chat -Q -q <prompt>` | `agora/leader_loop.py` | spawn the leader for a heartbeat (restricted toolset, no terminal). Same gate |
-| `hermes cron create <schedule> --name <name> --no-agent --script leader_heartbeat.sh --deliver local` | `project_planner.py` | create the heartbeat job |
-| `hermes cron list --json` | `project_planner.py` | verify a job still exists |
+| `hermes cron create <schedule> --name <name> --no-agent --script agora-heartbeat-<hash>.sh --deliver local` | `project_planner.py` | create the heartbeat job |
+| read the global cron `jobs.json` snapshot | `agora/heartbeat_jobs.py` | verify project-owned jobs, including paused ones |
 | `hermes cron edit <job_id> --schedule <schedule>` | `project_planner.py` | change the interval |
-| `hermes cron pause\|resume heartbeat-<project>` | `project_planner.py` | pause / resume the heartbeat |
+| `hermes cron pause\|resume <verified-job-id>` | `project_planner.py` | pause / resume the heartbeat |
 | `hermes cron remove <job_id>` | `project_planner.py` | remove the job |
-| `hermes profile create <name> --clone-from <src> --description <d>` | `agora/worker_manager.py` | only when cloning from an existing profile; the default path creates the profile directory itself and never shells out |
+| `hermes profile create <name> --clone-from <src> --description <d>` | `agora/worker_manager.py` | core creates every worker; the default clone source is `default` |
 
 Note the direction of the `HERMES_HOME` override on these: the cron and
 `profile` calls pass the **global** home explicitly so the job/registry belongs to
 the gateway, not to whichever profile happened to be active.
 
 **Worker toolsets** (written to the profile's `config.yaml` by
-`_patch_config_toolsets`): `terminal, file, web, skills, todo, session_search` —
+`configure_worker`): `terminal, file, web, skills, todo, session_search` —
 7 roles. The leader template uses `file, web, skills, todo, session_search` (no
 `terminal`), and `agora` is added at spawn. No `browser`, `tts`, `vision`,
 `code_execution`, `computer_use`, `cronjob`, `delegation`, `clarify`, or
@@ -148,11 +146,12 @@ the gateway, not to whichever profile happened to be active.
 FastAPI is absent, and the module still imports so the gateway can load the
 plugin's tools without a dashboard.
 
-### PyYAML (`yaml`)
+### Profile YAML
 
-`agora/utils.py` (`patch_config_model`), `agora/worker_manager.py`,
-`dashboard/plugin_api.py` — reading and writing profile `config.yaml`. PyYAML
-ships with Hermes; it is not declared as a plugin dependency.
+`agora/profile_config.py` uses Hermes's documented `hermes_yaml.safe_load` and
+`safe_dump`. Older hosts without `hermes_yaml` fall back to their existing
+PyYAML. Hermes 1.0 needs no extra package. Worker changes are written to an
+owner-only temporary file and read back before a worker is registered.
 
 ---
 
@@ -210,7 +209,7 @@ dashboard/plugin_api.py              REST routes for the dashboard
   [l] .agora.team_manager, .agora.worker_manager, .agora.worker_templates
   [l] .agora.utils, .agora.discussion.agent_spawn
   [l] .project_planner
-  [l] hermes_cli.profiles, yaml
+  [l] hermes_cli.profiles, ..agora.profile_config
 
 project_planner.py                   project lifecycle, AGENTS.md, heartbeat cron
   [M] .agora.utils
@@ -234,7 +233,7 @@ agora/team_manager.py                teams + role → worker dispatch map
 
 agora/worker_manager.py              worker profile lifecycle
   [M] .utils, .worker_templates
-  [l] yaml
+  [l] .profile_config
 
 agora/session_manager.py             session size tracking + rotation
   [l] .kanban_compat, .worker_manager
@@ -264,7 +263,7 @@ agora/storage/motions.py             legacy 1.x SQLite store
 agora/kanban_compat.py               kanban_db bridge (no internal deps)
 agora/worker_templates.py            8 role templates + SOUL.md rendering
 agora/utils.py                       path resolution, binary lookup, JSON helpers
-  [l] hermes_constants, yaml
+  [l] hermes_constants, .profile_config
 ```
 
 ### Cycles
@@ -308,7 +307,7 @@ helpers): `agora/utils.py`, `agora/kanban_compat.py`, `agora/worker_templates.py
 | `<global>/agora/run_discussion_<motion>.py` | ✓ | ✓ | generated discussion runner (one per motion) |
 | `<global>/agora/discussion_<motion>.log` | — | ✓ | runner stdout/stderr |
 | `<global>/agora/motions.db` | ✓ | — | **legacy 1.x store** — 2.0 never writes it (state lives on the board) |
-| `<global>/scripts/leader_heartbeat.sh` | ✓ | ✓ | heartbeat cron script (rewritten when its content changes) |
+| `<global>/scripts/agora-heartbeat-<hash>.sh` | ✓ | ✓ | heartbeat cron script (rewritten when its content changes) |
 | `<global>/cron/jobs.json` | ✓ | — | read to verify a heartbeat job still exists |
 | `<home>/skills/collaboration/<skill>/` | — | ✓ | bundled skills, deployed by `hermes agora setup` / `agora_start_project` |
 | `<home>/profiles/<name>/config.yaml` | ✓ | ✓ | worker profile config (copied from global, then toolsets/model patched) |
